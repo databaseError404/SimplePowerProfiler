@@ -10,7 +10,7 @@ Simple PowerProfiler on INA219, INA226, INA228, INA229, INA231, INA3221
 - [Этап 2: DIO, совместимость протокола, потери, USB robustness](docs/stage2-report.md).
 - [Этап 3: рекордер — захват, хранение, формат записи](docs/stage3-report.md).
 - [Этап 4: просмотр — LOD, метрики, графики, DIO](docs/stage4-report.md).
-- **Рекордер и просмотр:** [`source/ch583/WEB_USB/recorder/recorder.htm`](source/ch583/WEB_USB/recorder/recorder.htm) — статическая страница (Web Serial, Worker, OffscreenCanvas, файл `.pprec`); локальный запуск: `node tools/stage3/serve.mjs`.
+- **Измерение и графики:** [`source/ch583/WEB_USB/recorder/recorder.htm`](source/ch583/WEB_USB/recorder/recorder.htm) — Windows 11 Chrome/Edge, двойной клик; RAM-first: bounded ring последних 5 минут по умолчанию (10 с…30 мин), остановка/просмотр/сохранение удерживаемого снимка. Пересборка и тесты описаны в README рекордера.
 
 Текущее состояние — checkpoint старых наработок, не проверенный новый релиз.
 Этапы 1–4 плана выполнены почти полностью: сборка воспроизводима, baseline прошит, карта пинов и частоты

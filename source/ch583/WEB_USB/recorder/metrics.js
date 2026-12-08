@@ -18,12 +18,12 @@ export function rawMetrics(source, from, to) {
   let sumU = 0, sumI = 0, n = 0;
   let dioOr = 0, dioAnd = 0xFF, dioChanges = 0;
   let minUAt = -1, maxUAt = -1, minIAt = -1, maxIAt = -1;
-  const start = Math.max(0, Math.floor(from));
+  const start = Math.max(source.start || 0, Math.floor(from));
   const end = Math.min(source.length, Math.ceil(to));
   // Смена маски считается на паре k, если mask(k) != mask(k-1). Для диапазона, начинающегося
   // не с нуля, «предыдущей» считается пара start-1 — та же семантика, что в LOD-пирамиде,
   // иначе суммы по бакетам не совпадали бы с brute-force на границах диапазонов.
-  let prevDio = start > 0 && start < source.length ? source.dio(start - 1) : null;
+  let prevDio = start > (source.start || 0) && start < source.length ? source.dio(start - 1) : null;
   for (let k = start; k < end; k++) {
     const u = source.u(k), i = source.i(k), d = source.dio(k);
     if (minU === null || u < minU) { minU = u; minUAt = k; }
@@ -50,6 +50,10 @@ export function rawMetrics(source, from, to) {
  * @returns {{pairs:number,minU,maxU,minI,maxI,minUAt,maxUAt,minIAt,maxIAt,dioOr,dioAnd,dioChanges,exact:boolean,level:number}}
  */
 export function windowExtrema(pyramid, source, from, to) {
+  if (pyramid.absolute) {
+    const m = pyramid.query(source, Math.max(source.start, Math.floor(from)), Math.min(source.length, Math.ceil(to)));
+    return { ...m, minUAt: -1, maxUAt: -1, minIAt: -1, maxIAt: -1, exact: true, level: -1 };
+  }
   from = Math.max(0, Math.floor(from));
   to = Math.min(source.length, Math.ceil(to));
   if (to <= from) {
@@ -132,8 +136,10 @@ export function windowMetrics(pyramid, source, from, to, opts = {}) {
 }
 
 /** Метрики всей записи (по верхнему уровню пирамиды) + перевод в физические величины. */
-export function recordMetrics(pyramid, calib) {
-  const t = pyramid.totals;
+export function recordMetrics(pyramid, calib, source = null) {
+  const t = pyramid.absolute && source
+    ? pyramid.totalsFor(source, source.start, source.length)
+    : pyramid.totals;
   const kb = calib ? calib.k_bus_mv_per_code : 0.01220703125;
   const ki = calib ? calib.k_shunt_ma_per_code : 0.00001953125;
   return {

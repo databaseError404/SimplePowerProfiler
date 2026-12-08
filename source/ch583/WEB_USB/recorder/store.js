@@ -99,9 +99,20 @@ export class PairStore {
   /** Восстановление хранилища из частей файла (используется при открытии записи). */
   static fromParts(parts, chunkPairs = CHUNK_PAIRS_DEFAULT) {
     const st = new PairStore({ chunkPairs });
-    for (const p of parts) {
-      st.chunks.push({ ud: p.ud, iv: p.iv });
-      st.count += p.count;
+    for (const part of parts) {
+      let sourceOff = 0;
+      if (part.count > part.ud.length || part.count > part.iv.length) throw new Error('part count exceeds typed-array length');
+      const count = part.count;
+      while (sourceOff < count) {
+        let chunkIndex = st.count >> st.shift;
+        if (chunkIndex >= st.chunks.length) st._grow();
+        const chunkOff = st.count & st.mask;
+        const n = Math.min(count - sourceOff, st.chunkPairs - chunkOff);
+        st.chunks[chunkIndex].ud.set(part.ud.subarray(sourceOff, sourceOff + n), chunkOff);
+        st.chunks[chunkIndex].iv.set(part.iv.subarray(sourceOff, sourceOff + n), chunkOff);
+        st.count += n;
+        sourceOff += n;
+      }
     }
     return st;
   }

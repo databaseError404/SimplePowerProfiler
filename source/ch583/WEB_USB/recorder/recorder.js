@@ -25,10 +25,10 @@ export class Recorder {
   constructor(opts = {}) {
     this.groupBytes = opts.groupBytes || GROUP_BYTES_24BIT_DIO;
     this.pktcnt = opts.pktcnt || 20;
-    this.store = new PairStore({ chunkPairs: opts.chunkPairs || CHUNK_PAIRS_DEFAULT });
+    this.store = opts.store || new PairStore({ chunkPairs: opts.chunkPairs || CHUNK_PAIRS_DEFAULT });
     // LOD-пирамида строится инкрементально вместе с записью (Этап 4): рендер берёт из неё
     // min/max-энвелопу и активность DIO, поэтому стоимость кадра не зависит от длины записи.
-    this.pyramid = new LodPyramid({ base: opts.lodBase || 64 });
+    this.pyramid = opts.pyramid || new LodPyramid({ base: opts.lodBase || 64 });
     this.loss = new LossTracker(Math.floor(this.pktcnt / 2));
     this.events = [];
     this.eventOverflow = 0;
@@ -45,6 +45,8 @@ export class Recorder {
     this.cfgEcho = null;
     this.frdFormat = null;
     this.lastDio = null;
+    this.acceptPairs = true;
+    this.onFrame = opts.onFrame || null;
 
     // окно скорости: счётчики пар по интервалам 100 мс
     this._rateWindow = new Array(20).fill(0);
@@ -64,8 +66,10 @@ export class Recorder {
   }
 
   _onPair(u, i, dio) {
+    if (!this.acceptPairs) return;
+    const absIndex = 'totalReceived' in this.store ? this.store.totalReceived : this.store.length;
     this.store.append(u, i, dio);
-    this.pyramid.addPair(u, i, dio);
+    this.pyramid.addPair(u, i, dio, absIndex);
     this.loss.pairs++;
     this._ratePairs++;
     this.lastDio = dio;
@@ -90,6 +94,7 @@ export class Recorder {
     } else if (cmd === CMD.GRG && payload.length >= 4) {
       this.addEvent('i2c_reg', { addr: payload[0], reg: payload[1], data: payload[2] | (payload[3] << 8) });
     }
+    if (this.onFrame) this.onFrame(cmd, payload);
   }
 
   /** Добавить байты, принятые от порта. */
@@ -151,6 +156,9 @@ export class Recorder {
   get stats() {
     return {
       pairs: this.store.length,
+      receivedTotal: this.loss.pairs,
+      evicted: this.store.evicted || 0,
+      absoluteStart: this.store.startAbs || 0,
       blocks: this.loss.blocks,
       bytesStored: this.store.bytes,
       chunks: this.store.chunkCount,
@@ -172,7 +180,7 @@ export class Recorder {
   /** Заголовок для файла записи. */
   meta(extra = {}) {
     const loss = this.loss.summary;
-    return makeMeta({
+    const meta = makeMeta({
       cfg: { ...this.cfg, pairs_per_block: Math.floor(this.pktcnt / 2) },
       device: { ...this.device, ...(extra.device || {}) },
       loss,
@@ -180,6 +188,13 @@ export class Recorder {
       app: { ...(extra.app || {}) },
       ...extra,
     });
+    meta.counts.pairs = this.store.length;
+    if ('totalReceived' in this.store) meta.retention = {
+      capacity_pairs: this.store.capacity, received_total: this.store.totalReceived,
+      evicted_pairs: this.store.evicted, absolute_start_index: this.store.startAbs,
+      absolute_start_seconds: this.store.startAbs / (1e6 / (2 * this.cfg.time_us)),
+    };
+    return meta;
   }
 
   /** Части файла для сохранения (заголовок + данные). */

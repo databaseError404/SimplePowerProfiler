@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- CSP: страница ничего не грузит из сети и не отправляет данные (в Network нет запросов с измерениями). -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">
-<title>PowerProfiler — рекордер и просмотр (CH582F + INA228)</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-0ncsy5uyKYbdEVZrVQN1/4Dep1YPSj06M2NepAxFNGo='; worker-src blob:; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>PowerProfiler — живые графики (CH582F + INA228)</title>
 <!--
   Статическая страница: запись (Этап 3) и просмотр (Этап 4) — Web Serial + Worker + OffscreenCanvas.
   Данные не покидают браузер. Запись не зависит от просмотра: приём идёт в воркере.
@@ -48,39 +48,40 @@
 </style>
 </head>
 <body>
-<h1>PowerProfiler — рекордер и просмотр</h1>
+<h1>PowerProfiler — живые графики</h1>
 <div class="muted">
-  Запись U/I (24 бита) и 8 линий DIO по Web Serial, обработка и отрисовка — в Worker
-  (OffscreenCanvas). Данные не покидают браузер; страница открывается по https:// или localhost.
+  Просмотр U/I (24 бита) и 8 линий DIO по Web Serial с буфером в оперативной памяти.
+  Сохранение в файл — только по кнопке. Данные не покидают браузер; страница работает по HTTPS и при открытии локального файла в Chrome/Edge.
 </div>
 
-<h2>Подключение и запись</h2>
+<h2>Подключение и измерение</h2>
 <div class="row">
   <input id="butConnect" type="button" value="Подключить">
   <span id="devInfo" class="muted">—</span>
-  <button id="butStart" class="primary" disabled>Начать запись</button>
-  <button id="butStop" class="danger" disabled>Остановить</button>
-  <button id="butSave" disabled>Сохранить файл</button>
+  <button id="butStart" class="primary" disabled>Начать измерение</button>
+  <button id="butStop" class="danger" disabled>Остановить и зафиксировать</button>
+  <button id="butSave" disabled>Сохранить снимок RAM</button>
   <button id="butDemo">Демо-данные</button>
   <button id="butClear">Очистить буфер</button>
 </div>
 <div class="row">
   <label>Время преобразования: <select id="speed"></select></label>
+  <label>Хранить в кольце: <select id="retention"><option value="10">10 с</option><option value="30">30 с</option><option value="60">1 мин</option><option value="300" selected>5 мин</option><option value="600">10 мин</option><option value="1800">30 мин</option></select></label>
   <label>I2C, кГц: <input id="clk" type="number" value="1300" min="100" max="2000" step="100"></label>
   <label>pktcnt: <input id="pktcnt" type="number" value="20" min="2" max="34" step="2"></label>
   <label>Шунт, Ом: <input id="shunt" type="number" value="1" min="0.001" max="1000" step="0.1"></label>
-  <label><input id="toFile" type="checkbox" checked> писать сразу в файл</label>
 </div>
 <div class="hint">
-  Для 50 мкс нужен clk ≥ 1400 кГц. pktcnt — только чётный и ≤ 34. <span id="calInfo"></span>
+  RAM хранит только последние выбранные минуты; старые точки кольцо вытесняет (это не потеря USB). На диске сохранится только буфер; вытеснено <b id="stEvictedHint">0</b> пар. «Остановить» принимает хвост и фиксирует буфер; график можно масштабировать и сохранить.
+  Память ограничена выбранной длительностью и фактической частотой пар. Закрытие вкладки удалит несохранённые данные. Для 50 мкс нужен clk ≥ 1400 кГц; pktcnt — чётный и ≤ 34. <span id="calInfo"></span>
 </div>
 
 <h2>Просмотр</h2>
 <div class="row">
-  <button id="butFit">Всё</button>
+  <button id="butFit">Всё / Автомасштаб</button>
   <button id="butZoomIn">+</button>
   <button id="butZoomOut">−</button>
-  <label><input id="follow" type="checkbox" checked> следовать за новыми данными</label>
+  <label><input id="follow" type="checkbox" checked> Follow right при ручном масштабе</label>
   <label><input id="overlay" type="checkbox"> наложить U и I</label>
   <label><input id="showDio" type="checkbox" checked> дорожки DIO</label>
   <label><input id="points" type="checkbox" checked> точки отсчётов</label>
@@ -91,7 +92,7 @@
 </div>
 <canvas id="chart"></canvas>
 <div class="hint">
-  Колесо — зум к курсору, перетаскивание — сдвиг, двойной клик — показать всё. Курсор показывает
+  Автообзор подгоняет весь буфер при поступлении данных; Follow right действует только после ручного zoom/pan. Колесо — зум к курсору, перетаскивание — сдвиг, двойной клик — показать всё. Курсор показывает
   точные значения пары. <span id="curInfo">курсор вне графика</span>
 </div>
 
@@ -102,14 +103,15 @@
   <div class="stat"><span>I в окне (min … max)</span><b id="mwI">—</b></div>
   <div class="stat"><span>средние в окне (по запросу)</span><b id="mwAvg">—</b></div>
   <div class="stat"><span>DIO в окне</span><b id="mwDio">—</b></div>
-  <div class="stat"><span>U за всю запись</span><b id="maU">—</b></div>
-  <div class="stat"><span>I за всю запись</span><b id="maI">—</b></div>
-  <div class="stat"><span>DIO за всю запись</span><b id="maDio">—</b></div>
+  <div class="stat"><span>U в буфере</span><b id="maU">—</b></div>
+  <div class="stat"><span>I в буфере</span><b id="maI">—</b></div>
+  <div class="stat"><span>DIO в буфере</span><b id="maDio">—</b></div>
 </div>
 
 <h2>Ход записи</h2>
 <div class="grid">
-  <div class="stat"><span>пар записано</span><b id="stPairs">0</b></div>
+  <div class="stat"><span>пар в буфере</span><b id="stPairs">0</b></div>
+  <div class="stat"><span>получено всего / вытеснено</span><b id="stReceived">0 / 0</b></div>
   <div class="stat"><span>пар/с</span><b id="stRate">0</b></div>
   <div class="stat"><span>длительность</span><b id="stTime">0 с</b></div>
   <div class="stat"><span>память</span><b id="stMem">0 МиБ</b></div>
@@ -138,6 +140,1313 @@
   <a href="demo-view.htm">demo-view.htm</a> — синтетическая запись для проверки вида графиков.
 </div>
 
-<script type="module" src="./app.js"></script>
+<script>const workerSource = "(() => {\nconst factories = {\"worker.js\": function(exports, require) {\nconst { Recorder, StreamSink } = require(\"recorder.js\");\nconst { DEFAULT_HEADER_BYTES, openRecord, RecordFile, serializeParts } = require(\"recordfile.js\");\nconst { LodPyramid } = require(\"lod.js\");\nconst { Viewport } = require(\"viewport.js\");\nconst { ChartRenderer } = require(\"render.js\");\nconst { windowMetrics, recordMetrics } = require(\"metrics.js\");\nconst { RingPairStore, RingLodPyramid, ringSource } = require(\"ring.js\");\n/**\n * Воркер рекордера: разбор потока, хранение записей и отрисовка (Этапы 3–4).\n *\n * Почему рендер тоже здесь: данные (PairStore + LOD-пирамида) живут в воркере, поэтому рисовать\n * в OffscreenCanvas дешевле, чем копировать их в главный поток. Главный поток получает готовый\n * ImageBitmap и просто выводит его — интерфейс не зависит от объёма данных и не тормозит запись.\n *\n * Почему Web Serial читает главный поток: `navigator.serial` доступен только в окне,\n * а объект SerialPort не переносится между контекстами.\n *\n * Сообщения (см. app.js): init, start, bytes, file-handle, finish, save-blob, reset,\n * open-file, viewport, render, sample, poll.\n */\n\n\n\n\n\n\n\n\nlet rec = null;\nlet sink = null;\nlet cfg = null;\nlet recording = false;\nlet lastStatsSent = 0;\nlet lastFrameSent = 0;\nlet lastMetricsSent = 0;\nlet ringCapacity = 1;\nlet autoFit = true;\nlet evictionNoticeActive = false;\n\n// Просмотр: источник — либо живая запись (rec.store), либо открытый файл.\nlet source = null;            // {u,i,dio,length}\nlet pyramid = null;\nlet calib = { k_bus_mv_per_code: 0.01220703125, k_shunt_ma_per_code: 0.00001953125 };\nlet fileHeader = null;\nlet viewport = new Viewport({ pairs: 0, pairsPerSecond: 1000 });\nlet renderer = null;\nlet offscreen = null;\nlet viewState = { width: 800, height: 420, dpr: 1, overlay: false, showDio: true, withOverview: true,\n                  showPoints: true, showRange: true, showGrid: true };\nlet lastMetrics = null;\n\n/** Кадр 0x3A с одной парой (для демо-данных). */\nfunction packDemoPairs(u, i, dio) {\n  const uu = u & 0xFFFFFF, ii = i & 0xFFFFFF, d = dio & 0xFF;\n  return new Uint8Array([7, 0x3A,\n    uu & 0xFF, (uu >> 8) & 0xFF, (uu >> 16) & 0xFF,\n    ii & 0xFF, (ii >> 8) & 0xFF, (ii >> 16) & 0xFF, d]);\n}\n\nfunction post(msg, transfer) {\n  self.postMessage(msg, transfer || []);\n}\n\nfunction statsNow() {\n  if (!rec) return null;\n  rec.tick();\n  return rec.stats;\n}\n\nfunction sendStats(force = false) {\n  const now = performance.now();\n  if (!force && now - lastStatsSent < 200) return;\n  lastStatsSent = now;\n  post({ type: 'stats', stats: statsNow(), recording });\n}\n\n/** Переключить источник просмотра на живую запись. */\nfunction useRecording() {\n  if (!rec) return;\n  source = rec.store instanceof RingPairStore ? ringSource(rec.store) : rec.store;\n  pyramid = rec.pyramid;\n  fileHeader = null;\n  viewport.pairsPerSecond = 1e6 / (2 * (rec.cfg.time_us || 84));\n  viewport.setPairs(source.length, { startPair: source.start || 0 });\n}\n\nfunction ensureRenderer() {\n  if (renderer && offscreen && offscreen.width === Math.round(viewState.width * viewState.dpr)) return;\n  if (typeof OffscreenCanvas === 'undefined') return;\n  offscreen = new OffscreenCanvas(Math.max(1, Math.round(viewState.width * viewState.dpr)),\n                                 Math.max(1, Math.round(viewState.height * viewState.dpr)));\n  renderer = new ChartRenderer(offscreen, { source, pyramid, calib, dpr: viewState.dpr });\n  renderer.resize(viewState.width, viewState.height, viewState.dpr);\n  renderer.overlay = viewState.overlay;\n  renderer.showDio = viewState.showDio;\n}\n\n/** Кадр: собрать данные, нарисовать, отдать bitmap в главный поток. */\nfunction renderFrame(extra = {}) {\n  if (!source || !pyramid) {\n    post({ type: 'frame-empty' });\n    return;\n  }\n  ensureRenderer();\n  if (!renderer) {\n    post({ type: 'error', message: 'OffscreenCanvas недоступен в этом браузере' });\n    return;\n  }\n  renderer.source = source;\n  renderer.pyramid = pyramid;\n  renderer.calib = calib;\n  renderer.overlay = viewState.overlay;\n  renderer.showDio = viewState.showDio;\n  renderer.showPoints = viewState.showPoints !== false;\n  renderer.showRange = viewState.showRange !== false;\n  renderer.showGrid = viewState.showGrid !== false;\n  const stats = renderer.draw(viewport, { columns: Math.max(2, Math.floor(viewState.width)),\n                                          withOverview: viewState.withOverview });\n  const bitmap = offscreen.transferToImageBitmap();\n  post({ type: 'frame', bitmap, stats, viewport: viewport.state, ...extra }, [bitmap]);\n}\n\n/** Метрики окна и всей записи (по запросу — средние считаются по сырым парам). */\nfunction sendMetrics(withAvg = false) {\n  if (!source || !pyramid) return;\n  const from = Math.max(source.start || 0, Math.floor(viewport.from));\n  const to = Math.min(source.length, Math.ceil(viewport.to));\n  const win = windowMetrics(pyramid, source, from, to, { withAvg, maxPairsForAvg: 500000 });\n  const all = recordMetrics(pyramid, calib, source);\n  lastMetrics = { win, all, from, to };\n  post({ type: 'metrics', win, all, from, to, pps: viewport.pairsPerSecond });\n}\n\nself.onmessage = async (ev) => {\n  const m = ev.data;\n  try {\n    switch (m.type) {\n      case 'init': {\n        if (sink) { await sink.abort(); sink = null; }\n        cfg = m.cfg;\n        ringCapacity = Math.max(1, m.ringCapacity || Math.ceil((1e6 / (2 * cfg.timeUs)) * 300));\n        autoFit = true;\n        rec = new Recorder({\n          pktcnt: cfg.pktcnt, timeUs: cfg.timeUs, clkKhz: cfg.clkKhz,\n          groupBytes: cfg.groupBytes || 7,\n          store: new RingPairStore(ringCapacity), pyramid: new RingLodPyramid(ringCapacity),\n          onFrame: (cmd, payload) => post({ type: 'frame-cmd', cmd, payload }),\n        });\n        rec.acceptPairs = false;\n        calib = m.calib || calib;\n        viewport = new Viewport({ pairs: 0, pairsPerSecond: 1e6 / (2 * cfg.timeUs) });\n        viewport.setFollowLatest(m.followLatest !== false);\n        viewport.fit();\n        renderer = null;\n        useRecording();\n        post({ type: 'ready', caps: { fileSystem: typeof FileSystemFileHandle !== 'undefined',\n                                      offscreen: typeof OffscreenCanvas !== 'undefined' } });\n        break;\n      }\n\n      case 'file-handle': {\n        sink = new StreamSink(m.handle, m.headerBytes || DEFAULT_HEADER_BYTES);\n        await sink.open(rec.meta({ app: { streaming: true } }));\n        post({ type: 'log', text: 'потоковая запись в файл открыта' });\n        break;\n      }\n\n      case 'start': {\n        rec.device = m.device || {};\n        rec.startedAt = performance.now();\n        recording = true;\n        rec.acceptPairs = true;\n        useRecording();\n        post({ type: 'started' });\n        break;\n      }\n\n      case 'bytes': {\n        if (!rec) break;\n        rec.push(new Uint8Array(m.buffer));\n        if (recording) {\n          const oldStart = viewport.startPair;\n          const clamp = viewport.setPairs(source.length, { startPair: source.start });\n          if (autoFit) viewport.fit();\n          else if (viewport.followLatest) viewport.followTick();\n          if (!autoFit && !viewport.followLatest && clamp.evicted && oldStart !== source.start && !evictionNoticeActive) {\n            evictionNoticeActive = true;\n            post({ type: 'evicted-view', start: source.start, seconds: source.start / viewport.pairsPerSecond, fully: clamp.fullyEvicted });\n          }\n          const now = performance.now();\n          if (now - lastFrameSent >= 100) {\n            lastFrameSent = now;\n            renderFrame();\n          }\n          if (now - lastMetricsSent >= 500) {\n            lastMetricsSent = now;\n            sendMetrics(false);\n          }\n        }\n        sendStats();\n        break;\n      }\n\n      case 'cmd-frame':\n        post({ type: 'frame-cmd', cmd: m.cmd, payload: m.payload });\n        break;\n\n      case 'poll':\n        sendStats(true);\n        break;\n\n      case 'finish': {\n        recording = false;\n        rec.acceptPairs = false;\n        rec.stop();\n        let bytesWritten = null;\n        if (sink) {\n          bytesWritten = await sink.finish(rec.store, rec.meta({\n            app: { streaming: true },\n            device: m.device || rec.device,\n          }));\n        }\n        viewport.setPairs(source.length, { startPair: source.start || 0 });\n        renderFrame();\n        sendMetrics(false);\n        post({ type: 'finished', stats: rec.stats, bytesWritten });\n        break;\n      }\n\n      case 'save-blob': {\n        let parts;\n        let pairs;\n        if (source === rec.store || source?.ringStore === rec.store) {\n          parts = rec.fileParts(m.headerBytes || DEFAULT_HEADER_BYTES, { device: m.device || rec.device });\n          pairs = rec.store.length;\n        } else {\n          const openFile = source?.recordFile || (source instanceof RecordFile ? source : null);\n          const store = openFile\n            ? { length: openFile.length, parts: () => openFile.chunks.map(({ count, ud, iv }) => ({ count, ud, iv })) }\n            : source;\n          pairs = store?.length || 0;\n          const meta = openFile\n            ? { ...openFile.header, counts: { ...(openFile.header.counts || {}), pairs } }\n            : fileHeader || rec.meta({ app: { snapshot: true } });\n          parts = serializeParts(store || rec.store, meta, m.headerBytes || DEFAULT_HEADER_BYTES);\n        }\n        const blob = new Blob(parts, { type: 'application/octet-stream' });\n        post({ type: 'blob', blob, pairs });\n        break;\n      }\n\n      case 'reset': {\n        if (sink) { await sink.abort(); sink = null; }\n        rec = new Recorder({\n          pktcnt: cfg.pktcnt, timeUs: cfg.timeUs, clkKhz: cfg.clkKhz,\n          groupBytes: cfg.groupBytes || 7,\n          store: new RingPairStore(ringCapacity), pyramid: new RingLodPyramid(ringCapacity),\n          onFrame: (cmd, payload) => post({ type: 'frame-cmd', cmd, payload }),\n        });\n        rec.acceptPairs = false;\n        useRecording();\n        renderer = null;\n        renderFrame();\n        sendMetrics(false);\n        post({ type: 'reset-ok' });\n        break;\n      }\n\n      case 'open-file': {\n        // Главный поток передаёт содержимое файла как ArrayBuffer (без копирования).\n        const file = await openRecord(m.buffer);\n        const offset = file.header.retention?.absolute_start_index || 0;\n        source = { start: offset, length: offset + file.length, recordFile: file,\n          u: (k) => file.u(k - offset), i: (k) => file.i(k - offset), dio: (k) => file.dio(k - offset) };\n        calib = file.header.calib || calib;\n        fileHeader = file.header;\n        pyramid = new RingLodPyramid(Math.max(1, file.length));\n        const total = file.length;\n        const chunk = 250_000;\n        for (let off = 0; off < total; off += chunk) {\n          const to = Math.min(off + chunk, total);\n          for (let k = off; k < to; k++) pyramid.addPair(file.u(k), file.i(k), file.dio(k), offset + k);\n          post({ type: 'progress', what: 'lod', done: to, total });\n          await new Promise((r) => setTimeout(r, 0));\n        }\n        viewport = new Viewport({ pairs: offset + total, startPair: offset, pairsPerSecond: file.pairsPerSecond || 1000 });\n        viewport.fit();\n        renderer = null;             // источник сменился — пересоздать рендерер\n        post({ type: 'file-opened', header: file.header, length: total, truncatedTail: file.truncatedTail });\n        renderFrame({ after: 'open' });\n        sendMetrics(false);\n        break;\n      }\n\n      case 'viewport': {\n        if (m.autoFit !== undefined) autoFit = !!m.autoFit;\n        if (m.fit) { autoFit = true; evictionNoticeActive = false; viewport.fit(); }\n        if (m.setRange) viewport.setRange(m.setRange[0], m.setRange[1]);\n        if (m.zoomAt) viewport.zoomAt(m.zoomAt.x, m.zoomAt.factor, m.zoomAt.width);\n        if (m.panByPixels) viewport.panByPixels(m.panByPixels.dx, m.panByPixels.width);\n        if (m.panByFraction) viewport.panByFraction(m.panByFraction);\n        if (m.followLatest !== undefined) viewport.setFollowLatest(m.followLatest);\n        if (m.viewState) viewState = { ...viewState, ...m.viewState };\n        if (m.render !== false) renderFrame();\n        break;\n      }\n\n      case 'sample': {\n        if (!source || !source.length) break;\n        const idx = Math.max(source.start || 0, Math.min(source.length - 1, Math.round(viewport.xToPair(m.x, m.width))));\n        const sample = {\n          pair: idx,\n          u: source.u(idx), i: source.i(idx), dio: source.dio(idx),\n          u_mV: source.u(idx) * calib.k_bus_mv_per_code,\n          i_mA: source.i(idx) * calib.k_shunt_ma_per_code,\n          timeSeconds: idx / (viewport.pairsPerSecond || 1),\n        };\n        post({ type: 'sample', sample });\n        break;\n      }\n\n      case 'metrics':\n        sendMetrics(!!m.withAvg);\n        break;\n\n      case 'demo': {\n        post({ type: 'log', text: 'демо: получена команда' });\n        // Синтетическая запись для проверки просмотра без прибора: шум U/I, «лестница»\n        // нагрузки, импульс DIO шириной в одну пару и медленный бегущий бит на линиях DIO.\n        if (sink) { await sink.abort(); sink = null; }\n        const seconds = m.seconds || 5;\n        const pps = 10000;\n        const total = Math.round(seconds * pps);\n        const demo = new Recorder({ pktcnt: 20, timeUs: 50, clkKhz: 1500,\n                                    chunkPairs: cfg?.chunkPairs || (1 << 16) });\n        let lfsr = 0x1234;\n        for (let k = 0; k < total; k++) {\n          lfsr = (lfsr * 1664525 + 1013904223) >>> 0;\n          const noiseU = ((lfsr >>> 8) & 0x3F) - 32;                 // ±0.4 мВ шума\n          const step = Math.floor(k / (pps * 0.4));                  // «лестница» нагрузки\n          const u = 270300 + noiseU + ((step % 7) * 40);\n          const i = ((step % 7) * 60 - 180) + (((lfsr >>> 16) & 0x1F) - 16);\n          let dio = 0;\n          if (k === Math.floor(total / 2)) dio = 0x80;               // импульс в одну пару\n          if ((k % 5000) < 2000) dio |= 0x01;                        // медленный меандр D1\n          if ((k % 8000) < 1000) dio |= 0x04;\n          demo.push(packDemoPairs(u, i, dio));\n        }\n        demo.stop();\n        post({ type: 'log', text: `демо: сгенерировано пар ${demo.store.length}, кадров ${demo.stats.blocks}, `\n          + `пирамида ${demo.pyramid.pairs}` });\n        source = demo.store;\n        pyramid = demo.pyramid;\n        calib = { k_bus_mv_per_code: 0.01220703125, k_shunt_ma_per_code: 0.00001953125 };\n        fileHeader = demo.meta({ app: { demo: true } });\n        viewport = new Viewport({ pairs: demo.store.length, pairsPerSecond: pps });\n        viewport.fit();\n        renderer = null;\n        post({ type: 'file-opened', header: fileHeader, length: demo.store.length, truncatedTail: 0 });\n        renderFrame({ after: 'demo' });\n        sendMetrics(false);\n        break;\n      }\n\n      default:\n        post({ type: 'error', message: 'неизвестное сообщение: ' + m.type });\n    }\n  } catch (e) {\n    post({ type: 'error', message: String(e && e.message ? e.message : e) });\n  }\n};\n\nObject.assign(exports, {});\n},\n\"recorder.js\": function(exports, require) {\nconst { StreamParser, CMD, GROUP_BYTES_24BIT_DIO, signed24 } = require(\"parser.js\");\nconst { PairStore, LossTracker, CHUNK_PAIRS_DEFAULT, BYTES_PER_PAIR } = require(\"store.js\");\nconst { LodPyramid } = require(\"lod.js\");\nconst { makeMeta, serializeParts, buildHeader, HEADER_PREFIX_BYTES, DEFAULT_HEADER_BYTES } = require(\"recordfile.js\");\n/**\n * Ядро записи (Этап 3): парсер → компактное хранилище → счётчики/события.\n *\n * Не зависит от DOM и Worker: используется и в браузере (через worker.js), и в тестах Node.\n * Горячий путь (`push`) не выделяет объекты на каждую пару.\n */\n\n\n\n\n\nconst MAX_EVENTS = 4096;   // ограничение на список событий (UART — Этап 5)\n\nclass Recorder {\n  /**\n   * @param {object} [opts]\n   * @param {number} [opts.groupBytes=7]\n   * @param {number} [opts.chunkPairs]\n   * @param {number} [opts.pktcnt=20]\n   * @param {number} [opts.timeUs=84]\n   * @param {number} [opts.clkKhz=1300]\n   * @param {number} [opts.shuntOhm=1]\n   */\n  constructor(opts = {}) {\n    this.groupBytes = opts.groupBytes || GROUP_BYTES_24BIT_DIO;\n    this.pktcnt = opts.pktcnt || 20;\n    this.store = opts.store || new PairStore({ chunkPairs: opts.chunkPairs || CHUNK_PAIRS_DEFAULT });\n    // LOD-пирамида строится инкрементально вместе с записью (Этап 4): рендер берёт из неё\n    // min/max-энвелопу и активность DIO, поэтому стоимость кадра не зависит от длины записи.\n    this.pyramid = opts.pyramid || new LodPyramid({ base: opts.lodBase || 64 });\n    this.loss = new LossTracker(Math.floor(this.pktcnt / 2));\n    this.events = [];\n    this.eventOverflow = 0;\n    this.startedAt = null;\n    this.stoppedAt = null;\n    this.cfg = {\n      time_us: opts.timeUs || 84,\n      clk_khz: opts.clkKhz || 1300,\n      pktcnt: this.pktcnt,\n      mode: 'pairs24+dio',\n      group_bytes: this.groupBytes,\n    };\n    this.device = {};\n    this.cfgEcho = null;\n    this.frdFormat = null;\n    this.lastDio = null;\n    this.acceptPairs = true;\n    this.onFrame = opts.onFrame || null;\n\n    // окно скорости: счётчики пар по интервалам 100 мс\n    this._rateWindow = new Array(20).fill(0);\n    this._rateIndex = 0;\n    this._ratePairs = 0;\n    this._rateTick = 0;\n\n    this.parser = new StreamParser({\n      groupBytes: this.groupBytes,\n      onPair: (u, i, dio) => this._onPair(u, i, dio),\n      onFrame: (cmd, payload) => this._onFrame(cmd, payload),\n      onStatus: (counters) => this.loss.snapshot(counters),\n      onSeq: (seq) => this.loss.noteSeq(seq),\n      onMisalign: (size, cmd) => { this.loss.misaligned++; this.addEvent('misalign', { size, cmd }); },\n      onDeviceError: (cmd) => { this.loss.deviceErrors++; this.addEvent('device_error', { cmd }); },\n    });\n  }\n\n  _onPair(u, i, dio) {\n    if (!this.acceptPairs) return;\n    const absIndex = 'totalReceived' in this.store ? this.store.totalReceived : this.store.length;\n    this.store.append(u, i, dio);\n    this.pyramid.addPair(u, i, dio, absIndex);\n    this.loss.pairs++;\n    this._ratePairs++;\n    this.lastDio = dio;\n  }\n\n  _onFrame(cmd, payload) {\n    if (cmd === CMD.CFG) {\n      // ответ на CMD_DEV_CFG: [pktcnt, multiplier, time(u16), clk(u16), ...]\n      if (payload.length >= 6) {\n        this.cfgEcho = {\n          pktcnt: payload[0],\n          multiplier: payload[1],\n          time_us: payload[2] | (payload[3] << 8),\n          clk_khz: payload[4] | (payload[5] << 8),\n        };\n      }\n    } else if (cmd === CMD.FRD && payload.length >= 1) {\n      this.frdFormat = payload[0];\n    } else if (cmd === CMD.VER && payload.length >= 4) {\n      this.device.dev_id = payload[0] | (payload[1] << 8);\n      this.device.ver = payload[2] | (payload[3] << 8);\n    } else if (cmd === CMD.GRG && payload.length >= 4) {\n      this.addEvent('i2c_reg', { addr: payload[0], reg: payload[1], data: payload[2] | (payload[3] << 8) });\n    }\n    if (this.onFrame) this.onFrame(cmd, payload);\n  }\n\n  /** Добавить байты, принятые от порта. */\n  push(bytes) {\n    if (this.startedAt === null) this.startedAt = performance.now();\n    const n = this.parser.push(bytes);\n    this.loss.blocks = this.parser.frames;\n    return n;\n  }\n\n  addEvent(type, data) {\n    if (this.events.length >= MAX_EVENTS) {\n      this.eventOverflow++;\n      // вытесняем только «массовые» типы, важные (потери) оставляем\n      const idx = this.events.findIndex((e) => e.type === 'i2c_reg' || e.type === 'uart');\n      if (idx >= 0) this.events.splice(idx, 1);\n      else return;\n    }\n    this.events.push({ t: this.startedAt === null ? 0 : performance.now() - this.startedAt, type, ...data });\n  }\n\n  /** Снимок счётчиков прибора (CMD_DEV_STA). */\n  status(counters) {\n    this.loss.snapshot(counters);\n  }\n\n  /** Периодический вызов из UI/воркера: обновляет окно скорости. */\n  tick(nowMs = performance.now()) {\n    if (this._rateTick === 0) { this._rateTick = nowMs; return; }\n    const dt = nowMs - this._rateTick;\n    if (dt < 100) return;\n    const steps = Math.min(this._rateWindow.length, Math.floor(dt / 100));\n    for (let k = 0; k < steps; k++) {\n      this._rateIndex = (this._rateIndex + 1) % this._rateWindow.length;\n      this._rateWindow[this._rateIndex] = 0;\n    }\n    this._rateWindow[this._rateIndex] = this._ratePairs;\n    this._ratePairs = 0;\n    this._rateTick = nowMs;\n  }\n\n  get ratePairsPerSecond() {\n    const total = this._rateWindow.reduce((a, b) => a + b, 0);\n    const filled = this._rateWindow.filter((v) => v > 0).length || this._rateWindow.length;\n    return total / (filled * 0.1);\n  }\n\n  get elapsedSeconds() {\n    if (this.startedAt === null) return 0;\n    const end = this.stoppedAt === null ? performance.now() : this.stoppedAt;\n    return (end - this.startedAt) / 1000;\n  }\n\n  stop() {\n    this.stoppedAt = performance.now();\n    this.parser.reset();     // неполный хвост кадра не считаем данными\n  }\n\n  get stats() {\n    return {\n      pairs: this.store.length,\n      receivedTotal: this.loss.pairs,\n      evicted: this.store.evicted || 0,\n      absoluteStart: this.store.startAbs || 0,\n      blocks: this.loss.blocks,\n      bytesStored: this.store.bytes,\n      chunks: this.store.chunkCount,\n      pyramidBytes: this.pyramid.bytes,\n      pyramidPairs: this.pyramid.pairs,\n      pairsPerSecond: this.ratePairsPerSecond,\n      elapsedSeconds: this.elapsedSeconds,\n      rateBytesPerSecond: this.ratePairsPerSecond * BYTES_PER_PAIR,\n      misaligned: this.loss.misaligned,\n      deviceErrors: this.loss.deviceErrors,\n      seqGaps: this.loss.seqGaps,\n      events: this.events.length,\n      eventOverflow: this.eventOverflow,\n      lastDio: this.lastDio,\n      estimate: this.loss.estimate,\n    };\n  }\n\n  /** Заголовок для файла записи. */\n  meta(extra = {}) {\n    const loss = this.loss.summary;\n    const meta = makeMeta({\n      cfg: { ...this.cfg, pairs_per_block: Math.floor(this.pktcnt / 2) },\n      device: { ...this.device, ...(extra.device || {}) },\n      loss,\n      events: this.events.slice(0, 512),     // в заголовок — первые события, остальное в отчёте\n      app: { ...(extra.app || {}) },\n      ...extra,\n    });\n    meta.counts.pairs = this.store.length;\n    if ('totalReceived' in this.store) meta.retention = {\n      capacity_pairs: this.store.capacity, received_total: this.store.totalReceived,\n      evicted_pairs: this.store.evicted, absolute_start_index: this.store.startAbs,\n      absolute_start_seconds: this.store.startAbs / (1e6 / (2 * this.cfg.time_us)),\n    };\n    return meta;\n  }\n\n  /** Части файла для сохранения (заголовок + данные). */\n  fileParts(headerBytes = DEFAULT_HEADER_BYTES, extra = {}) {\n    return serializeParts(this.store, this.meta(extra), headerBytes);\n  }\n}\n\n/**\n * Потоковая запись в файл (File System Access API): заголовок резервируется и дописывается\n * при остановке, чанки пишутся по мере заполнения. Память не растёт вместе с длительностью записи\n * (в памяти остаются только незаписанные чанки и счётчики).\n */\nclass StreamSink {\n  /**\n   * @param {FileSystemFileHandle} handle\n   * @param {number} [headerBytes]\n   */\n  constructor(handle, headerBytes = DEFAULT_HEADER_BYTES) {\n    this.handle = handle;\n    this.headerBytes = headerBytes;\n    this.writable = null;\n    this.writtenChunks = 0;\n    this.bytesWritten = 0;\n  }\n\n  async open(meta) {\n    this.writable = await this.handle.createWritable();\n    const header = buildHeader(meta, this.headerBytes);\n    await this.writable.write(header);\n    this.bytesWritten = header.length;\n    this.writtenChunks = 0;\n  }\n\n  /** Записать все полностью заполненные чанки, которых ещё нет в файле. */\n  async flush(store) {\n    if (!this.writable) return 0;\n    const parts = store.parts();\n    let written = 0;\n    for (let i = this.writtenChunks; i < parts.length; i++) {\n      const p = parts[i];\n      const full = p.count === store.chunkPairs || i === parts.length - 1 && store.count > 0;\n      if (!full) break;                       // последний неполный чанк пишем на остановке\n      const cnt = new Uint8Array(4);\n      new DataView(cnt.buffer).setUint32(0, p.count, true);\n      await this.writable.write(cnt);\n      await this.writable.write(new Uint8Array(p.ud.buffer, p.ud.byteOffset, p.count * 4));\n      await this.writable.write(new Uint8Array(p.iv.buffer, p.iv.byteOffset, p.count * 4));\n      this.bytesWritten += 4 + p.count * 8;\n      this.writtenChunks = i + 1;\n      written++;\n    }\n    return written;\n  }\n\n  /** Дописать хвост и обновить заголовок итоговыми счётчиками. */\n  async finish(store, meta) {\n    if (!this.writable) return this.bytesWritten;\n    const parts = store.parts();\n    for (let i = this.writtenChunks; i < parts.length; i++) {\n      const p = parts[i];\n      const cnt = new Uint8Array(4);\n      new DataView(cnt.buffer).setUint32(0, p.count, true);\n      await this.writable.write(cnt);\n      await this.writable.write(new Uint8Array(p.ud.buffer, p.ud.byteOffset, p.count * 4));\n      await this.writable.write(new Uint8Array(p.iv.buffer, p.iv.byteOffset, p.count * 4));\n      this.bytesWritten += 4 + p.count * 8;\n      this.writtenChunks = i + 1;\n    }\n    const header = buildHeader(meta, this.headerBytes);\n    await this.writable.write({ type: 'write', position: 0, data: header });\n    await this.writable.close();\n    this.writable = null;\n    return this.bytesWritten;\n  }\n\n  async abort() {\n    if (this.writable) {\n      try { await this.writable.close(); } catch (e) { /* ignore */ }\n      this.writable = null;\n    }\n  }\n}\n\n\nObject.assign(exports, {\"HEADER_PREFIX_BYTES\":HEADER_PREFIX_BYTES,\"DEFAULT_HEADER_BYTES\":DEFAULT_HEADER_BYTES,\"BYTES_PER_PAIR\":BYTES_PER_PAIR,\"MAX_EVENTS\":MAX_EVENTS,\"Recorder\":Recorder,\"StreamSink\":StreamSink});\n},\n\"parser.js\": function(exports, require) {\n\n/**\n * Инкрементальный парсер протокола PowerProfiler `[size][cmd][payload]`.\n *\n * Этап 3 (PLAN.md): устойчив к произвольной нарезке USB-чанков — границы могут попадать\n * внутрь заголовка, внутрь поля и вообще между байтами. Данные 24-битного режима INA228\n * приходят группами по 7 байт: U24 (LE, без знака), I24 (LE, знаковое дополнение до 32),\n * DIO (маска 8 линий). Группировка проверяется по размеру payload — за границу кадра\n * парсер НЕ выходит (это отличие от pp.js, который при нечётном pktcnt читает мусор\n * из следующего кадра).\n *\n * Модуль не зависит от DOM и работает и в браузере, и в Node (ESM).\n */\n\nconst CMD = {\n  VER: 0x00,      // версия устройства\n  PVER: 0x14,     // версия протокола и возможности (Этап 2)\n  CFG: 0x01,      // конфигурация I2C и старт измерения (ответ = cfg_i2c)\n  SCF: 0x02,      // сохранение конфигурации\n  STA: 0x03,      // счётчики (блоки записано/потеряно, ...)\n  GRG: 0x10,      // чтение регистра I2C\n  SRG: 0x11,      // запись регистра I2C\n  FRD: 0x18,      // формат чтения (16/24 бита, режимы)\n  ECAD: 0x38,     // конфигурация INA228 и старт/стоп измерения\n  EADC: 0x3A,     // поток данных 24 бита (U/I/DIO)\n  SEQ: 0x3B,      // резерв: поток с номерами блоков (проект Этапа 2, раздел 4)\n  I2C_PWR: 0x40,  // питание внешнего датчика\n  ERR_FLAG: 0x80, // бит ошибки в коде команды\n};\n\nconst GROUP_BYTES_24BIT_DIO = 7;   // INA228, 24 бита, пары U/I + DIO\nconst GROUP_BYTES_24BIT = 6;       // 24 бита без DIO (другие датчики)\nconst GROUP_BYTES_16BIT = 4;       // 16 бит: U, I\n\n/** Знаковое расширение 24-битного значения до 32 бит (JS-битовые операции 32-битные). */\nfunction signed24(v) {\n  return (v << 8) >> 8;\n}\n\nclass StreamParser {\n  /**\n   * @param {object} opts\n   * @param {number} [opts.groupBytes=7]  размер группы данных в кадре 0x3A\n   * @param {(u:number,i:number,dio:number,index:number)=>void} [opts.onPair]\n   * @param {(cmd:number,payload:Uint8Array,index:number)=>void} [opts.onFrame]\n   * @param {(counters:object,payload:Uint8Array)=>void} [opts.onStatus]\n   * @param {(size:number,cmd:number)=>void} [opts.onMisalign]\n   * @param {(cmd:number)=>void} [opts.onDeviceError]\n   * @param {(seq:number)=>void} [opts.onSeq]   номер блока из 0x3B (проект расширения)\n   */\n  constructor(opts = {}) {\n    this.groupBytes = opts.groupBytes || GROUP_BYTES_24BIT_DIO;\n    this.onPair = opts.onPair || null;\n    this.onFrame = opts.onFrame || null;\n    this.onStatus = opts.onStatus || null;\n    this.onMisalign = opts.onMisalign || null;\n    this.onDeviceError = opts.onDeviceError || null;\n    this.onSeq = opts.onSeq || null;\n\n    this.buf = new Uint8Array(opts.bufferBytes || 8192);\n    this.head = 0;      // начало необработанных данных\n    this.tail = 0;      // конец данных\n    this.pairs = 0;     // всего пар\n    this.frames = 0;    // всего кадров\n    this.badFrames = 0; // кадров с нарушением формата\n    this.deviceErrors = 0;\n  }\n\n  reset() {\n    this.head = this.tail = 0;\n    this.pairs = this.frames = this.badFrames = this.deviceErrors = 0;\n  }\n\n  /** Сколько байт ещё не разобрано (неполный кадр). */\n  get pending() {\n    return this.tail - this.head;\n  }\n\n  /**\n   * Добавить принятые байты. Возвращает число добавленных байт.\n   * @param {Uint8Array} bytes\n   */\n  push(bytes) {\n    const n = bytes.length;\n    if (n === 0) return 0;\n    this._ensure(n);\n    this.buf.set(bytes, this.tail);\n    this.tail += n;\n    this._parse();\n    return n;\n  }\n\n  _ensure(n) {\n    if (this.tail + n <= this.buf.length) return;\n    const pending = this.tail - this.head;\n    if (pending + n <= this.buf.length) {\n      // сдвигаем остаток в начало — обычный случай, без роста\n      this.buf.copyWithin(0, this.head, this.tail);\n      this.head = 0;\n      this.tail = pending;\n      return;\n    }\n    let size = this.buf.length;\n    while (size < pending + n) size *= 2;\n    const nb = new Uint8Array(size);\n    nb.set(this.buf.subarray(this.head, this.tail), 0);\n    this.buf = nb;\n    this.head = 0;\n    this.tail = pending;\n  }\n\n  _parse() {\n    const buf = this.buf;\n    const group = this.groupBytes;\n    while (this.tail - this.head >= 2) {\n      const size = buf[this.head];\n      const cmd = buf[this.head + 1];\n      const total = size + 2;\n      if (this.tail - this.head < total) break;         // кадр ещё не пришёл целиком\n      const payloadStart = this.head + 2;\n      this.frames++;\n\n      if (cmd & CMD.ERR_FLAG) {\n        this.deviceErrors++;\n        if (this.onDeviceError) this.onDeviceError(cmd & 0x7F);\n      } else if (cmd === CMD.EADC || cmd === CMD.SEQ) {\n        // 0x3B = [u16 seq][те же группы, что у 0x3A] — резерв под расширение протокола\n        const head = cmd === CMD.SEQ ? 2 : 0;\n        if (head) {\n          if (this.onSeq) this.onSeq(buf[payloadStart] | (buf[payloadStart + 1] << 8));\n        }\n        if ((size - head) % group !== 0 || size < head) {\n          // нарушение выравнивания: нельзя «добирать» байты из следующего кадра\n          this.badFrames++;\n          if (this.onMisalign) this.onMisalign(size, cmd);\n        } else {\n          let off = payloadStart + head;\n          const end = payloadStart + size;\n          const onPair = this.onPair;\n          if (onPair) {\n            while (off < end) {\n              const u = buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16);\n              const i = signed24(buf[off + 3] | (buf[off + 4] << 8) | (buf[off + 5] << 16));\n              const dio = buf[off + 6];\n              onPair(u, i, dio, this.pairs++);\n              off += 7;\n            }\n          } else {\n            this.pairs += (size - head) / group;\n          }\n        }\n      } else if (cmd === CMD.STA && this.onStatus) {\n        this.onStatus(decodeStatus(buf, payloadStart, size), buf.subarray(payloadStart, payloadStart + size));\n      } else if (this.onFrame) {\n        this.onFrame(cmd, buf.subarray(payloadStart, payloadStart + size), this.pairs);\n      }\n      this.head += total;\n    }\n    if (this.head === this.tail) {\n      this.head = this.tail = 0;   // буфер пуст — сбрасываем без копирования\n    }\n  }\n}\n\n/** Разбор ответа CMD_DEV_STA: u32 блоков записано, u32 блоков потеряно, [u32 кольцо, u32 ошибки I2C]. */\nfunction decodeStatus(buf, off, size) {\n  const dv = new DataView(buf.buffer, buf.byteOffset + off, size);\n  const out = { blocksWritten: null, blocksDropped: null, readsLostRing: null, i2cErrors: null };\n  if (size >= 4) out.blocksWritten = dv.getUint32(0, true);\n  if (size >= 8) out.blocksDropped = dv.getUint32(4, true);\n  if (size >= 12) out.readsLostRing = dv.getUint32(8, true);\n  if (size >= 16) out.i2cErrors = dv.getUint32(12, true);\n  return out;\n}\n\nObject.assign(exports, {\"CMD\":CMD,\"GROUP_BYTES_24BIT_DIO\":GROUP_BYTES_24BIT_DIO,\"GROUP_BYTES_24BIT\":GROUP_BYTES_24BIT,\"GROUP_BYTES_16BIT\":GROUP_BYTES_16BIT,\"signed24\":signed24,\"StreamParser\":StreamParser,\"decodeStatus\":decodeStatus});\n},\n\"store.js\": function(exports, require) {\n\n/**\n * Хранилище записанных пар U/I/DIO: компактные TypedArray-чанки.\n *\n * Этап 3 (PLAN.md): приём не зависит от рендера; запись не должна незаметно перезаписывать\n * старые данные (никакого «короткого raw-ring» — только рост или явный отказ).\n *\n * Раскладка на пару — 8 байт:\n *   ud  : Uint32Array — U24 в младших 24 битах, DIO в старших 8 битах;\n *   iv  : Int32Array  — I24 со знаком.\n * Чанки фиксированного размера (по умолчанию 65536 пар = 512 КиБ) — рост без копирования\n * уже принятых данных и удобная основа для LOD-пирамиды Этапа 4.\n */\n\nconst CHUNK_PAIRS_DEFAULT = 1 << 16;   // 65536 пар = 512 КиБ на чанк\nconst BYTES_PER_PAIR = 8;\n\nclass PairStore {\n  /** @param {{chunkPairs?:number}} [opts] */\n  constructor(opts = {}) {\n    this.chunkPairs = opts.chunkPairs || CHUNK_PAIRS_DEFAULT;\n    if ((this.chunkPairs & (this.chunkPairs - 1)) !== 0) {\n      throw new Error('chunkPairs должно быть степенью двойки');\n    }\n    this.shift = Math.log2(this.chunkPairs);\n    this.mask = this.chunkPairs - 1;\n    /** @type {{ud:Uint32Array, iv:Int32Array}[]} */\n    this.chunks = [];\n    this.count = 0;\n  }\n\n  get length() {\n    return this.count;\n  }\n\n  /** Выделено байт под данные (без заголовков объектов). */\n  get bytes() {\n    return this.count === 0 && this.chunks.length === 0\n      ? 0\n      : this.chunks.length * this.chunkPairs * BYTES_PER_PAIR;\n  }\n\n  get chunkCount() {\n    return this.chunks.length;\n  }\n\n  _grow() {\n    this.chunks.push({\n      ud: new Uint32Array(this.chunkPairs),\n      iv: new Int32Array(this.chunkPairs),\n    });\n  }\n\n  /** Горячий путь: добавление одной пары. */\n  append(u, i, dio) {\n    const c = this.count >> this.shift;\n    if (c >= this.chunks.length) this._grow();\n    const off = this.count & this.mask;\n    this.chunks[c].ud[off] = (u & 0xFFFFFF) | ((dio & 0xFF) << 24);\n    this.chunks[c].iv[off] = i;\n    this.count++;\n  }\n\n  /** Чтение пары по индексу. */\n  u(index) {\n    const c = index >> this.shift;\n    return this.chunks[c].ud[index & this.mask] & 0xFFFFFF;\n  }\n\n  i(index) {\n    const c = index >> this.shift;\n    return this.chunks[c].iv[index & this.mask];\n  }\n\n  dio(index) {\n    const c = index >> this.shift;\n    return this.chunks[c].ud[index & this.mask] >>> 24;\n  }\n\n  /** Удобная форма для тестов и анализа. */\n  get(index) {\n    return { u: this.u(index), i: this.i(index), dio: this.dio(index) };\n  }\n\n  /** Перебор в порядке записи (без выделения объектов на каждую пару при useCallback). */\n  forEach(fn) {\n    for (let idx = 0; idx < this.count; idx++) fn(this.u(idx), this.i(idx), this.dio(idx), idx);\n  }\n\n  /** Части, из которых собирается файл записи (без копирования данных). */\n  parts() {\n    const out = [];\n    for (let c = 0; c < this.chunks.length; c++) {\n      const n = Math.min(this.chunkPairs, this.count - c * this.chunkPairs);\n      out.push({ count: n, ud: this.chunks[c].ud, iv: this.chunks[c].iv });\n    }\n    return out;\n  }\n\n  /** Восстановление хранилища из частей файла (используется при открытии записи). */\n  static fromParts(parts, chunkPairs = CHUNK_PAIRS_DEFAULT) {\n    const st = new PairStore({ chunkPairs });\n    for (const part of parts) {\n      let sourceOff = 0;\n      if (part.count > part.ud.length || part.count > part.iv.length) throw new Error('part count exceeds typed-array length');\n      const count = part.count;\n      while (sourceOff < count) {\n        let chunkIndex = st.count >> st.shift;\n        if (chunkIndex >= st.chunks.length) st._grow();\n        const chunkOff = st.count & st.mask;\n        const n = Math.min(count - sourceOff, st.chunkPairs - chunkOff);\n        st.chunks[chunkIndex].ud.set(part.ud.subarray(sourceOff, sourceOff + n), chunkOff);\n        st.chunks[chunkIndex].iv.set(part.iv.subarray(sourceOff, sourceOff + n), chunkOff);\n        st.count += n;\n        sourceOff += n;\n      }\n    }\n    return st;\n  }\n}\n\n/**\n * Счётчики потерь и оценка пропущенных пар.\n *\n * Поток 0x3A не содержит номеров блоков, поэтому точная детекция возможна только по счётчикам\n * прибора (CMD_DEV_STA) — либо, в будущем, по номерам блоков (0x3B, проект Этапа 2).\n *\n * Оценка «сколько пар пропущено» = (блоков записано + блоков потеряно) × пар_в_блоке − принято пар.\n * В эту величину входит конвейерный задел (FIFO прибора + буферы драйвера, ~4 КБ ≈ 570 пар\n * при pktcnt=20 — измерено на Этапе 1), поэтому значения меньше ~1000 пар потерей не являются.\n * Чтобы уменьшить задел, снимок счётчиков на остановке делается после дренажа порта.\n */\nclass LossTracker {\n  constructor(pairsPerBlock = 10) {\n    this.pairsPerBlock = pairsPerBlock;\n    this.snapshots = [];      // [{counters, pairs, blocks}]\n    this.blocks = 0;          // принято кадров 0x3A\n    this.pairs = 0;           // принято пар\n    this.misaligned = 0;      // кадры с нарушением выравнивания\n    this.deviceErrors = 0;\n    this.seqGaps = 0;         // разрывы номеров блоков (если прошивка пришлёт 0x3B)\n    this.lastSeq = null;\n    this.seqLostBlocks = 0;\n  }\n\n  /** Снимок счётчиков прибора (вызывается на старте, по ходу и на остановке). */\n  snapshot(counters) {\n    if (!counters) return;\n    this.snapshots.push({ counters: { ...counters }, pairs: this.pairs, blocks: this.blocks });\n    if (this.snapshots.length > 64) this.snapshots.splice(1, this.snapshots.length - 32);\n  }\n\n  /** Учёт номера блока из 0x3B (резерв на будущее): разрыв = потеря. */\n  noteSeq(seq) {\n    if (this.lastSeq !== null) {\n      const gap = (seq - this.lastSeq) & 0xFFFF;\n      if (gap > 1) {\n        this.seqGaps++;\n        this.seqLostBlocks += gap - 1;\n      }\n    }\n    this.lastSeq = seq;\n  }\n\n  get estimate() {\n    const n = this.snapshots.length;\n    if (n < 2) return null;\n    const a = this.snapshots[0], b = this.snapshots[n - 1];\n    const ca = a.counters, cb = b.counters;\n    if (ca.blocksWritten == null || cb.blocksWritten == null ||\n        ca.blocksDropped == null || cb.blocksDropped == null) return null;\n    const written = cb.blocksWritten - ca.blocksWritten;\n    const dropped = cb.blocksDropped - ca.blocksDropped;\n    const pairsDelta = b.pairs - a.pairs;\n    const producedPairs = (written + dropped) * this.pairsPerBlock;\n    return {\n      blocksWritten: written,\n      blocksDropped: dropped,\n      pairsReceived: pairsDelta,\n      pairsProduced: producedPairs,\n      missingPairsUpperBound: Math.max(0, producedPairs - pairsDelta),\n      pipelineNote: 'включает конвейерный задел (FIFO + драйвер, ~4 КБ)',\n    };\n  }\n\n  get summary() {\n    return {\n      pairs: this.pairs,\n      blocks: this.blocks,\n      misaligned: this.misaligned,\n      deviceErrors: this.deviceErrors,\n      seqGaps: this.seqGaps,\n      seqLostBlocks: this.seqLostBlocks,\n      countersStart: this.snapshots.length ? this.snapshots[0].counters : null,\n      countersEnd: this.snapshots.length ? this.snapshots[this.snapshots.length - 1].counters : null,\n      // счётчики прошивки с правками Этапа 2 (у старой прошивки их нет — null)\n      readsLostRing: this.snapshots.length ? this.snapshots[this.snapshots.length - 1].counters.readsLostRing : null,\n      i2cErrors: this.snapshots.length ? this.snapshots[this.snapshots.length - 1].counters.i2cErrors : null,\n      estimate: this.estimate,\n    };\n  }\n}\n\nObject.assign(exports, {\"CHUNK_PAIRS_DEFAULT\":CHUNK_PAIRS_DEFAULT,\"BYTES_PER_PAIR\":BYTES_PER_PAIR,\"PairStore\":PairStore,\"LossTracker\":LossTracker});\n},\n\"lod.js\": function(exports, require) {\n\n/**\n * LOD-пирамида (Этап 4): min/max-энвелопа U/I + активность DIO.\n *\n * Зачем: стоимость кадра должна зависеть от числа пикселей и выбранного уровня, а не от длины\n * записи. Пирамида строится инкрементально во время записи и в фоне при открытии файла.\n *\n * Уровень 0 — бакеты по `base` пар (по умолчанию 64), уровень k — бакеты по `base * 2^k`.\n * На каждый бакет хранится:\n *   minU/maxU — U24 без знака, minI/maxI — I24 со знаком;\n *   dioOr     — объединение масок DIO за бакет (какие линии были активны);\n *   dioAnd    — пересечение масок (какие линии держались высокими всё время);\n *   dioChanges — сколько раз маска менялась внутри бакета.\n * По dioChanges/dioOr прореживание показывает АКТИВНОСТЬ, а не усреднённый уровень:\n * импульс шириной в одну пару не исчезает ни на одном уровне.\n *\n * Стоимость добавления пары амортизированно ~2 обновления бакетов (уровень 0 всегда,\n * родитель — только когда бакет завершился).\n */\n\nconst LOD_BASE = 64;\nconst BYTES_PER_BUCKET = 4 + 4 + 4 + 4 + 1 + 1 + 2 + 1 + 1 + 4 + 4;   // + mask, meanU, meanI\n\nfunction makeLevel(bucketPairs, capacity) {\n  return {\n    bucketPairs,\n    capacity,\n    minU: new Uint32Array(capacity).fill(0xFFFFFFFF),\n    maxU: new Uint32Array(capacity),\n    minI: new Int32Array(capacity).fill(0x7FFFFFFF),\n    maxI: new Int32Array(capacity).fill(-0x80000000),\n    dioOr: new Uint8Array(capacity),\n    dioAnd: new Uint8Array(capacity).fill(0xFF),\n    dioChanges: new Uint16Array(capacity),\n    // Какие ИМЕННО линии менялись внутри бакета (битовая маска). Нужно для отрисовки:\n    // если в колонке менялась другая линия, ровный уровень этой линии не должен «дробиться».\n    dioChangedMask: new Uint8Array(capacity),\n    // Средние значения (для главной линии графика: envelope при шумном сигнале читается плохо).\n    // Хранится целочисленное среднее, обновляется «бегущим» способом без накопления суммы.\n    meanU: new Uint32Array(capacity),\n    meanI: new Int32Array(capacity),\n    seen: new Uint8Array(capacity),\n  };\n}\n\nfunction growLevel(level, capacity) {\n  const grow = (arr, Ctor, fill) => {\n    const a = new Ctor(capacity);\n    if (fill !== undefined) a.fill(fill);\n    a.set(arr);\n    return a;\n  };\n  level.minU = grow(level.minU, Uint32Array, 0xFFFFFFFF);\n  level.maxU = grow(level.maxU, Uint32Array);\n  level.minI = grow(level.minI, Int32Array, 0x7FFFFFFF);\n  level.maxI = grow(level.maxI, Int32Array, -0x80000000);\n  level.dioOr = grow(level.dioOr, Uint8Array);\n  level.dioAnd = grow(level.dioAnd, Uint8Array, 0xFF);\n  level.dioChanges = grow(level.dioChanges, Uint16Array);\n  level.dioChangedMask = grow(level.dioChangedMask, Uint8Array);\n  level.meanU = grow(level.meanU, Uint32Array);\n  level.meanI = grow(level.meanI, Int32Array);\n  level.seen = grow(level.seen, Uint8Array);\n  level.capacity = capacity;\n}\n\nclass LodPyramid {\n  /**\n   * @param {object} [opts]\n   * @param {number} [opts.base=64]            пар в бакете уровня 0\n   * @param {number} [opts.initialPairs=65536] начальная ёмкость уровня 0\n   * @param {number} [opts.maxLevels=16]\n   */\n  constructor(opts = {}) {\n    this.base = opts.base || LOD_BASE;\n    if ((this.base & (this.base - 1)) !== 0) throw new Error('base должен быть степенью двойки');\n    this.maxLevels = opts.maxLevels || 12;\n    this.levels = [makeLevel(this.base, Math.max(1, Math.ceil((opts.initialPairs || 65536) / this.base)))];\n    this.count = 0;\n    this._lastDio = null;\n  }\n\n  get pairs() {\n    return this.count;\n  }\n\n  /** Сколько уровней содержат данные. */\n  get depth() {\n    return this.levels.length;\n  }\n\n  /** Приблизительный объём памяти пирамиды, байт. */\n  get bytes() {\n    let sum = 0;\n    for (const l of this.levels) sum += l.capacity * BYTES_PER_BUCKET;\n    return sum;\n  }\n\n  reset() {\n    this.levels = [makeLevel(this.base, this.levels[0].capacity)];\n    this.count = 0;\n    this._lastDio = null;\n  }\n\n  _level(k) {\n    while (this.levels.length <= k && this.levels.length < this.maxLevels) {\n      const prev = this.levels[this.levels.length - 1];\n      this.levels.push(makeLevel(prev.bucketPairs * 2, Math.max(1, Math.ceil(prev.capacity / 2))));\n    }\n    return this.levels[k];\n  }\n\n  _updateBucket(l, b, u, i, d, changedMask, n) {\n    if (b >= l.capacity) growLevel(l, Math.max(b + 1, l.capacity * 2));\n    if (u < l.minU[b]) l.minU[b] = u;\n    if (u > l.maxU[b]) l.maxU[b] = u;\n    if (i < l.minI[b]) l.minI[b] = i;\n    if (i > l.maxI[b]) l.maxI[b] = i;\n    // целочисленное «бегущее» среднее: mean += round((v - mean) / n)\n    if (n <= 1) { l.meanU[b] = u; l.meanI[b] = i; }\n    else {\n      l.meanU[b] += Math.round((u - l.meanU[b]) / n);\n      l.meanI[b] += Math.round((i - l.meanI[b]) / n);\n    }\n    l.dioOr[b] |= d;\n    if (l.seen[b]) l.dioAnd[b] &= d; else { l.dioAnd[b] = d; l.seen[b] = 1; }\n    if (changedMask) {\n      if (l.dioChanges[b] < 0xFFFF) l.dioChanges[b] += 1;\n      l.dioChangedMask[b] |= changedMask;\n    }\n  }\n\n  /** Влить агрегат дочернего бакета в родительский (не используется при прямой агрегации). */\n  _mergeBucket(parent, pb, child, cb) {\n    if (pb >= parent.capacity) growLevel(parent, Math.max(pb + 1, parent.capacity * 2));\n    if (child.minU[cb] < parent.minU[pb]) parent.minU[pb] = child.minU[cb];\n    if (child.maxU[cb] > parent.maxU[pb]) parent.maxU[pb] = child.maxU[cb];\n    if (child.minI[cb] < parent.minI[pb]) parent.minI[pb] = child.minI[cb];\n    if (child.maxI[cb] > parent.maxI[pb]) parent.maxI[pb] = child.maxI[cb];\n    parent.dioOr[pb] |= child.dioOr[cb];\n    if (parent.seen[pb]) parent.dioAnd[pb] &= child.dioAnd[cb];\n    else { parent.dioAnd[pb] = child.dioAnd[cb]; parent.seen[pb] = 1; }\n    parent.dioChangedMask[pb] |= child.dioChangedMask[cb];\n    // родитель только что создан (первый бакет): его среднее — среднее двух детей\n    parent.meanU[pb] = Math.round((child.meanU[cb] + child.meanU[cb + 1 < child.capacity ? cb + 1 : cb]) / 2);\n    parent.meanI[pb] = Math.round((child.meanI[cb] + child.meanI[cb + 1 < child.capacity ? cb + 1 : cb]) / 2);\n    const ch = parent.dioChanges[pb] + child.dioChanges[cb];\n    parent.dioChanges[pb] = ch > 0xFFFF ? 0xFFFF : ch;\n  }\n\n  /**\n   * Добавить одну пару (горячий путь при записи).\n   *\n   * Пара обновляет бакет каждого существующего уровня, поэтому неполные бакеты (в конце записи\n   * и на каждом уровне) сразу содержат корректный агрегат — запросам не нужна особая обработка.\n   * Новый уровень создаётся только когда у верхнего уровня завершился первый бакет, и его\n   * агрегат сразу собирается из двух готовых дочерних бакетов (без потери данных).\n   *\n   * Смена маски DIO считается на паре k, если mask(k) != mask(k-1); тогда счётчики уровней\n   * суммируются без потери граничных смен (та же семантика в `rawMetrics`).\n   */\n  addPair(u, i, dio) {\n    const uu = u & 0xFFFFFF;\n    const ii = (i << 8) >> 8;\n    const d = dio & 0xFF;\n    // маска линий, изменившихся на этой паре (для отрисовки ровных уровней без «зубцов»)\n    const changedMask = this._lastDio === null ? 0 : (this._lastDio ^ d);\n    const idx = this.count;\n\n    for (let level = 0; level < this.levels.length; level++) {\n      const l = this.levels[level];\n      const b = Math.floor(idx / l.bucketPairs);\n      this._updateBucket(l, b, uu, ii, d, changedMask, idx - b * l.bucketPairs + 1);\n    }\n\n    // расширение пирамиды вверх: когда первый бакет верхнего уровня заполнился\n    const top = this.levels[this.levels.length - 1];\n    if (idx + 1 === top.bucketPairs * 2 && this.levels.length < this.maxLevels) {\n      const parent = this._level(this.levels.length);\n      this._mergeBucket(parent, 0, top, 0);\n      this._mergeBucket(parent, 0, top, 1);\n    }\n\n    this.count = idx + 1;\n    this._lastDio = d;\n  }\n\n  /** Добавить диапазон пар из источника (PairStore или RecordFile). */\n  addFrom(source, from, to) {\n    for (let k = from; k < to; k++) this.addPair(source.u(k), source.i(k), source.dio(k));\n  }\n\n  /**\n   * Полная (пере)сборка из источника порциями — чтобы не блокировать поток.\n   * @param {{u:Function,i:Function,dio:Function,length:number}} source\n   * @param {{chunkPairs?:number, onProgress?:Function, yieldTo?:Function}} [opts]\n   */\n  async buildFrom(source, opts = {}) {\n    const chunk = opts.chunkPairs || 250_000;\n    this.reset();\n    const total = source.length;\n    for (let off = 0; off < total; off += chunk) {\n      const to = Math.min(off + chunk, total);\n      for (let k = off; k < to; k++) this.addPair(source.u(k), source.i(k), source.dio(k));\n      if (opts.onProgress) opts.onProgress(to, total);\n      if (opts.yieldTo) await opts.yieldTo();\n    }\n    return this;\n  }\n\n  /** Размер бакета уровня в парах. */\n  bucketPairs(level) {\n    return this.base * (1 << level);\n  }\n\n  /** Бакет уровня, содержащий пару (или null, если данных нет). */\n  bucketOf(level, pairIndex) {\n    const l = this.levels[level];\n    if (!l || pairIndex >= this.count) return null;\n    const b = Math.floor(pairIndex / l.bucketPairs);\n    if (b >= l.capacity || l.minU[b] === 0xFFFFFFFF) return null;\n    return {\n      level, index: b, bucketPairs: l.bucketPairs,\n      from: b * l.bucketPairs, to: Math.min((b + 1) * l.bucketPairs, this.count),\n      minU: l.minU[b], maxU: l.maxU[b], minI: l.minI[b], maxI: l.maxI[b],\n      meanU: l.meanU[b], meanI: l.meanI[b],\n      dioOr: l.dioOr[b], dioAnd: l.dioAnd[b], dioChanges: l.dioChanges[b],\n      dioChangedMask: l.dioChangedMask[b],\n    };\n  }\n\n  /** Метрики всей записи: верхний заполненный уровень (он покрывает всё) + число смен DIO. */\n  get totals() {\n    let minU = 0xFFFFFFFF, maxU = 0, minI = 0x7FFFFFFF, maxI = -0x80000000;\n    let dioOr = 0, dioChanges = 0;\n    for (let level = this.levels.length - 1; level >= 0; level--) {\n      const l = this.levels[level];\n      const buckets = Math.ceil(this.count / l.bucketPairs);\n      if (buckets === 0) continue;\n      for (let b = 0; b < buckets && b < l.capacity; b++) {\n        if (l.minU[b] === 0xFFFFFFFF) continue;\n        if (l.minU[b] < minU) minU = l.minU[b];\n        if (l.maxU[b] > maxU) maxU = l.maxU[b];\n        if (l.minI[b] < minI) minI = l.minI[b];\n        if (l.maxI[b] > maxI) maxI = l.maxI[b];\n        dioOr |= l.dioOr[b];\n        dioChanges += l.dioChanges[b];\n      }\n      break;    // верхнего заполненного уровня достаточно\n    }\n    return {\n      pairs: this.count,\n      minU: minU === 0xFFFFFFFF ? null : minU,\n      maxU: maxU === 0xFFFFFFFF ? null : maxU,\n      minI: minI === 0x7FFFFFFF ? null : minI,\n      maxI: maxI === 0x7FFFFFFF ? null : maxI,\n      dioOr, dioChanges,\n    };\n  }\n}\n\n/**\n * Подготовка данных для отрисовки: по одной записи на колонку пикселей.\n *\n * Если на колонку приходится не больше `base` пар (64), читаются СЫРЫЕ пары — это точный режим:\n * энвелопа и уровни DIO без прореживания. Иначе берётся уровень пирамиды с бакетом ≤ шага колонки,\n * и данные — min/max-энвелопа плюс активность DIO (объединение/пересечение масок и число смен).\n *\n * Стоимость O(число колонок × base) в точном режиме и O(число колонок) в режиме пирамиды —\n * то есть не зависит от длины записи.\n */\nfunction buildAbsoluteColumns(pyramid, source, { from, to, columns }) {\n  const span = Math.max(1, to - from), step = span / columns;\n  const out = { absolute: true, raw: false, columns, step, from, to, level: -1, filled: 0,\n    minU: new Int32Array(columns), maxU: new Int32Array(columns), minI: new Int32Array(columns), maxI: new Int32Array(columns),\n    meanU: new Int32Array(columns), meanI: new Int32Array(columns), dioOr: new Uint8Array(columns), dioAnd: new Uint8Array(columns),\n    dioChanges: new Uint8Array(columns), dioChangedMask: new Uint8Array(columns), dioExact: null, dioExactValid: null };\n  out.minU.fill(0x7fffffff); out.maxU.fill(-0x7fffffff);\n  out.minI.fill(0x7fffffff); out.maxI.fill(-0x7fffffff);\n  if (step <= pyramid.base) {\n    out.raw = true;\n    const exactDio = step <= 1;\n    if (exactDio) { out.dioExact = new Uint8Array(columns); out.dioExactValid = new Uint8Array(columns); }\n    const colCount = new Uint32Array(columns);\n    let prev = null;\n    const first = Math.max(source.start, Math.floor(from));\n    const end = Math.min(source.length, Math.ceil(to));\n    for (let k = first; k < end; k++) {\n      const u = source.u(k), i = source.i(k), d = source.dio(k);\n      const c0 = Math.min(columns - 1, Math.max(0, Math.floor((k - from) / step)));\n      const c1 = Math.min(columns - 1, Math.max(c0, Math.floor((k + 1 - from) / step - 1e-9)));\n      for (let c = c0; c <= c1; c++) {\n        if (u < out.minU[c]) out.minU[c] = u;\n        if (u > out.maxU[c]) out.maxU[c] = u;\n        if (i < out.minI[c]) out.minI[c] = i;\n        if (i > out.maxI[c]) out.maxI[c] = i;\n        const n = ++colCount[c];\n        out.meanU[c] += Math.round((u - out.meanU[c]) / n);\n        out.meanI[c] += Math.round((i - out.meanI[c]) / n);\n        out.dioOr[c] |= d;\n        out.dioAnd[c] = n === 1 ? d : out.dioAnd[c] & d;\n        if (exactDio) { out.dioExact[c] = d; out.dioExactValid[c] = 1; }\n        if (out.filled < c + 1) out.filled = c + 1;\n      }\n      if (prev !== null && prev !== d) {\n        if (out.dioChanges[c0] < 255) out.dioChanges[c0]++;\n        out.dioChangedMask[c0] |= prev ^ d;\n      }\n      prev = d;\n    }\n    for (let c = 0; c < columns; c++) if (!colCount[c]) {\n      out.minU[c] = out.maxU[c] = out.minI[c] = out.maxI[c] = 0x7fffffff;\n    }\n    return out;\n  }\n  for (let c = 0; c < columns; c++) {\n    const a = Math.max(source.start, Math.floor(from + c * step));\n    const b = Math.min(source.length, Math.ceil(from + (c + 1) * step));\n    const m = pyramid.query(source, a, b);\n    if (!m.pairs) { out.minU[c] = out.maxU[c] = out.minI[c] = out.maxI[c] = 0x7fffffff; out.dioAnd[c] = 0; continue; }\n    out.minU[c] = m.minU; out.maxU[c] = m.maxU; out.minI[c] = m.minI; out.maxI[c] = m.maxI;\n    out.meanU[c] = Math.round(m.avgU); out.meanI[c] = Math.round(m.avgI); out.dioOr[c] = m.dioOr; out.dioAnd[c] = m.dioAnd;\n    out.dioChanges[c] = Math.min(255, m.dioChanges); out.dioChangedMask[c] = m.dioChangedMask || 0; out.filled = c + 1;\n  }\n  const level = Math.max(0, Math.floor(Math.log2(Math.max(1, step / pyramid.base))));\n  out.level = level;\n  return out;\n}\n\nfunction buildColumns(pyramid, source, { from, to, columns, forceLod = false } = {}) {\n  if (pyramid.absolute) return buildAbsoluteColumns(pyramid, source, { from, to, columns });\n  const span = Math.max(1, to - from);\n  const step = span / columns;\n  const out = {\n    raw: false, columns, step, from, to, level: -1, filled: 0,\n    minU: new Int32Array(columns), maxU: new Int32Array(columns),\n    minI: new Int32Array(columns), maxI: new Int32Array(columns),\n    meanU: new Int32Array(columns), meanI: new Int32Array(columns),\n    dioOr: new Uint8Array(columns), dioAnd: new Uint8Array(columns),\n    dioChanges: new Uint8Array(columns),\n    // Какие линии менялись в колонке (по битам). Именно это, а не dioChanges, определяет,\n    // когда ровный уровень линии рисуется линией, а когда — меткой активности.\n    dioChangedMask: new Uint8Array(columns),\n    dioExact: null,\n  };\n  const colCount = new Uint32Array(columns);   // сколько пар попало в колонку (для средних)\n  for (let c = 0; c < columns; c++) {\n    out.minU[c] = 0x7FFFFFFF; out.maxU[c] = -0x7FFFFFFF;\n    out.minI[c] = 0x7FFFFFFF; out.maxI[c] = -0x7FFFFFFF;\n    out.dioAnd[c] = 0xFF;\n  }\n\n  // Точный режим: если на колонку приходится не больше `base` пар, дешевле (и точнее)\n  // прочитать сырые пары — тогда и DIO показывается настоящим уровнем.\n  // forceLod=true — для обзора: он мелкий, и читать ради него всю запись незачем.\n  if (!forceLod && step <= pyramid.base) {\n    out.raw = true;\n    const exactDio = step <= 1;\n    if (exactDio) out.dioExact = new Uint8Array(columns);\n    let prev = from > 0 ? source.dio(from - 1) : null;\n    const end = Math.min(to, source.length);\n    for (let k = from; k < end; k++) {\n      const u = source.u(k), i = source.i(k), d = source.dio(k);\n      // Пара может занимать НЕСКОЛЬКО колонок (при сильном зуме) — заполняем их все,\n      // иначе незаполненные колонки выглядели бы как уровень 0 («зубцы»).\n      const c0 = Math.min(columns - 1, Math.max(0, Math.floor((k - from) / step)));\n      const c1 = Math.min(columns - 1, Math.max(c0, Math.floor((k + 1 - from) / step - 1e-9)));\n      for (let c = c0; c <= c1; c++) {\n        if (u < out.minU[c]) out.minU[c] = u;\n        if (u > out.maxU[c]) out.maxU[c] = u;\n        if (i < out.minI[c]) out.minI[c] = i;\n        if (i > out.maxI[c]) out.maxI[c] = i;\n        // точный режим: бегущее среднее по фактическому числу пар в колонке\n        const n = ++colCount[c];\n        out.meanU[c] += Math.round((u - out.meanU[c]) / n);\n        out.meanI[c] += Math.round((i - out.meanI[c]) / n);\n        out.dioOr[c] |= d;\n        out.dioAnd[c] &= d;\n        if (exactDio) out.dioExact[c] = d;\n        if (out.filled < c + 1) out.filled = c + 1;\n      }\n      // смена маски учитывается один раз — в первой колонке пары\n      if (prev !== null && prev !== d) {\n        if (out.dioChanges[c0] < 255) out.dioChanges[c0]++;\n        out.dioChangedMask[c0] |= (prev ^ d);\n      }\n      prev = d;\n    }\n    return out;\n  }\n\n  // уровень: бакет не крупнее шага колонки, но не глубже доступных данных\n  let level = 0;\n  while (level + 1 < pyramid.levels.length && pyramid.bucketPairs(level + 1) <= step) level++;\n  out.level = level;\n\n  const bucketPairs = pyramid.bucketPairs(level);\n  const l = pyramid.levels[level];\n  const firstBucket = Math.floor(from / bucketPairs);\n  const lastBucket = Math.min(Math.floor((to - 1) / bucketPairs), Math.ceil(pyramid.count / bucketPairs) - 1,\n                              l.capacity - 1);\n\n  for (let b = firstBucket; b <= lastBucket; b++) {\n    if (b < 0 || l.minU[b] === 0xFFFFFFFF) continue;\n    const bStart = b * bucketPairs;\n    const cStart = Math.max(0, Math.floor((bStart - from) / step));\n    const cEnd = Math.min(columns - 1, Math.floor((bStart + bucketPairs - 1 - from) / step));\n    for (let c = cStart; c <= cEnd; c++) {\n      if (l.minU[b] < out.minU[c]) out.minU[c] = l.minU[b];\n      if (l.maxU[b] > out.maxU[c]) out.maxU[c] = l.maxU[b];\n      if (l.minI[b] < out.minI[c]) out.minI[c] = l.minI[b];\n      if (l.maxI[b] > out.maxI[c]) out.maxI[c] = l.maxI[b];\n      // среднее по колонке: взвешенно по числу пар каждого бакета\n      const w = Math.min(bucketPairs, to - b * bucketPairs);\n      const nc = colCount[c] + w;\n      out.meanU[c] = Math.round((out.meanU[c] * colCount[c] + l.meanU[b] * w) / nc);\n      out.meanI[c] = Math.round((out.meanI[c] * colCount[c] + l.meanI[b] * w) / nc);\n      colCount[c] = nc;\n      out.dioOr[c] |= l.dioOr[b];\n      out.dioAnd[c] &= l.dioAnd[b];\n      out.dioChangedMask[c] |= l.dioChangedMask[b];\n      const ch = l.dioChanges[b] + out.dioChanges[c];\n      out.dioChanges[c] = ch > 255 ? 255 : ch;\n      if (out.filled < c + 1) out.filled = c + 1;\n    }\n  }\n  return out;\n}\n\nObject.assign(exports, {\"LOD_BASE\":LOD_BASE,\"LodPyramid\":LodPyramid,\"buildColumns\":buildColumns});\n},\n\"recordfile.js\": function(exports, require) {\nconst { PairStore, CHUNK_PAIRS_DEFAULT, BYTES_PER_PAIR } = require(\"store.js\");\n/**\n * Формат файла записи PowerProfiler (Этап 3, проектируется здесь).\n *\n * Раскладка:\n *   смещение 0            : ASCII \"PPREC1\" (6 байт) — магия + версия формата\n *   смещение 6            : u16 headerBytes (LE) — размер области заголовка\n *   смещение 8            : UTF-8 JSON заголовка, добитый нулями до headerBytes\n *   смещение 8+headerBytes: чанки данных подряд:\n *                             u32 count (LE)\n *                             count * u32  — U24 (младшие 24 бита) + DIO (старшие 8)\n *                             count * i32  — I24 со знаком\n *\n * Заголовок (JSON) несёт всё, что нужно для воспроизведения шкал и контроля целостности:\n *   format/version, created, app, device (DevID/Ver/INA228), cfg (time/clk/pktcnt/режим/пары в секунду),\n *   calib (шунт, коэффициенты), counts (пары/блоки/потери/ошибки), events (UART и прочие события — Этап 5).\n *\n * Такой формат:\n *   * пишется потоково (область заголовка резервируется и дописывается при остановке);\n *   * читается без копирования — чанки становятся типизированными представлениями над буфером файла;\n *   * расширяется добавлением полей в JSON (версия в магии и в header.version).\n */\n\n\nconst MAGIC = 'PPREC1';\nconst FORMAT_VERSION = 1;\nconst DEFAULT_HEADER_BYTES = 8192;\nconst HEADER_PREFIX_BYTES = 8;          // магия (6) + u16 размера заголовка\n\n/** Коэффициенты отображения (по умолчанию — плата стенда: шунт 1 Ом, ±163.84 мВ). */\nfunction defaultCalibration(shuntOhm = 1.0) {\n  return {\n    shunt_ohm: shuntOhm,\n    vshunt_fsr_mv: 163.84,\n    k_bus_mv_per_code: 0.01220703125,              // U[мВ] = raw * k\n    k_shunt_ma_per_code: 0.00001953125 / shuntOhm, // I[мА] = raw * k (1 LSB 20 бит = 312.5 нВ)\n    note: 'pp.js использует шунт 10 Ом — для платы стенда шкала мА там в 10 раз меньше',\n  };\n}\n\n/** Сборка области заголовка фиксированного размера. */\nfunction buildHeader(meta, headerBytes = DEFAULT_HEADER_BYTES) {\n  const json = new TextEncoder().encode(JSON.stringify(meta));\n  const total = HEADER_PREFIX_BYTES + headerBytes;\n  if (json.length > headerBytes) {\n    throw new Error(`заголовок не влезает в ${headerBytes} байт (нужно ${json.length})`);\n  }\n  const out = new Uint8Array(total);\n  for (let i = 0; i < MAGIC.length; i++) out[i] = MAGIC.charCodeAt(i);\n  new DataView(out.buffer).setUint16(6, headerBytes, true);\n  out.set(json, HEADER_PREFIX_BYTES);\n  return out;\n}\n\n/** Части для сборки файла: заголовок + чанки (без копирования данных). */\nfunction serializeParts(store, meta, headerBytes = DEFAULT_HEADER_BYTES) {\n  const parts = [buildHeader(meta, headerBytes)];\n  for (const p of store.parts()) {\n    const cnt = new Uint8Array(4);\n    new DataView(cnt.buffer).setUint32(0, p.count, true);\n    parts.push(cnt);\n    parts.push(new Uint8Array(p.ud.buffer, p.ud.byteOffset, p.count * 4));\n    parts.push(new Uint8Array(p.iv.buffer, p.iv.byteOffset, p.count * 4));\n  }\n  return parts;\n}\n\n/** Blob со всей записью (для скачивания из браузера или проверки в Node). */\nfunction serializeToBlob(store, meta, headerBytes = DEFAULT_HEADER_BYTES) {\n  return new Blob(serializeParts(store, meta, headerBytes));\n}\n\n/** Прочитать заголовок из буфера (без разбора данных). */\nfunction readHeader(buffer) {\n  const u8 = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);\n  if (u8.length < HEADER_PREFIX_BYTES) throw new Error('файл короче заголовка');\n  let magic = '';\n  for (let i = 0; i < MAGIC.length; i++) magic += String.fromCharCode(u8[i]);\n  if (magic !== MAGIC) throw new Error(`не файл записи PowerProfiler (магия ${JSON.stringify(magic)})`);\n  const headerBytes = new DataView(u8.buffer, u8.byteOffset, u8.length).getUint16(6, true);\n  const jsonStart = HEADER_PREFIX_BYTES;\n  const jsonEnd = jsonStart + headerBytes;\n  if (u8.length < jsonEnd) throw new Error('файл обрезан в области заголовка');\n  let end = jsonStart;\n  while (end < jsonEnd && u8[end] !== 0) end++;\n  const json = new TextDecoder().decode(u8.subarray(jsonStart, end));\n  return { header: JSON.parse(json), headerBytes, dataOffset: jsonEnd };\n}\n\n/**\n * Открытая запись: заголовок + доступ к парам по индексу без копирования данных.\n * Чанки берутся представлениями над буфером файла.\n */\nclass RecordFile {\n  constructor(buffer) {\n    const { header, headerBytes, dataOffset } = readHeader(buffer);\n    this.header = header;\n    this.headerBytes = headerBytes;\n    this.bytes = buffer.byteLength !== undefined ? buffer.byteLength : buffer.length;\n    const u8 = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);\n    const dv = new DataView(u8.buffer, u8.byteOffset, u8.length);\n\n    /** @type {{count:number, ud:Uint32Array, iv:Int32Array, start:number}[]} */\n    this.chunks = [];\n    this.length = 0;\n    let off = dataOffset;\n    let truncatedTail = 0;\n    while (off + 4 <= u8.length) {\n      const count = dv.getUint32(off, true);\n      const need = 4 + count * BYTES_PER_PAIR;\n      if (off + need > u8.length) {\n        // Файл обрезан (запись прервана): в формате сначала весь массив ud, затем весь iv,\n        // поэтому читаем только те пары, у которых есть ОБА значения.\n        const avail = u8.length - (off + 4);\n        const udAvail = Math.min(count, Math.floor(avail / 4));\n        const ivAvail = Math.min(count, Math.max(0, Math.floor((avail - count * 4) / 4)));\n        truncatedTail = Math.max(0, Math.min(udAvail, ivAvail));\n        if (truncatedTail > 0) {\n          const base = u8.byteOffset + off + 4;\n          const ud = new Uint32Array(u8.buffer, base, truncatedTail);\n          const iv = new Int32Array(u8.buffer, base + count * 4, truncatedTail);\n          this.chunks.push({ count: truncatedTail, ud, iv, start: this.length, partial: true });\n          this.length += truncatedTail;\n        }\n        break;\n      }\n      const ud = new Uint32Array(u8.buffer, u8.byteOffset + off + 4, count);\n      const iv = new Int32Array(u8.buffer, u8.byteOffset + off + 4 + count * 4, count);\n      this.chunks.push({ count, ud, iv, start: this.length });\n      this.length += count;\n      off += need;\n    }\n    this.truncatedTail = truncatedTail;\n  }\n\n  u(index) {\n    const c = this._chunkOf(index);\n    return this.chunks[c].ud[index - this.chunks[c].start] & 0xFFFFFF;\n  }\n\n  i(index) {\n    const c = this._chunkOf(index);\n    return this.chunks[c].iv[index - this.chunks[c].start];\n  }\n\n  dio(index) {\n    const c = this._chunkOf(index);\n    return this.chunks[c].ud[index - this.chunks[c].start] >>> 24;\n  }\n\n  get(index) {\n    return { u: this.u(index), i: this.i(index), dio: this.dio(index) };\n  }\n\n  /** Двоичный поиск чанка по индексу пары. */\n  _chunkOf(index) {\n    if (index < 0 || index >= this.length) throw new RangeError('индекс вне записи');\n    let lo = 0, hi = this.chunks.length - 1;\n    while (lo < hi) {\n      const mid = (lo + hi + 1) >> 1;\n      if (this.chunks[mid].start <= index) lo = mid; else hi = mid - 1;\n    }\n    return lo;\n  }\n\n  /** Преобразование в PairStore (если нужно дальше работать как с живой записью). */\n  toStore() {\n    return PairStore.fromParts(this.chunks.map((c) => ({ count: c.count, ud: c.ud, iv: c.iv })));\n  }\n\n  /** Сколько пар в секунду следует из заголовка (для шкалы времени). */\n  get pairsPerSecond() {\n    const cfg = this.header.cfg || {};\n    return cfg.pairs_per_s || (cfg.time_us ? 1e6 / (2 * cfg.time_us) : null);\n  }\n}\n\n/** Разбор буфера/Blob целиком. */\nasync function openRecord(source) {\n  const buffer = source instanceof ArrayBuffer\n    ? source\n    : (source.arrayBuffer ? await source.arrayBuffer() : new Uint8Array(source).buffer);\n  return new RecordFile(buffer);\n}\n\n/** Заголовок для новой записи (используется и при сохранении в память, и при потоковой записи в файл). */\nfunction makeMeta({\n  cfg = {}, calib = defaultCalibration(), device = {}, loss = {}, events = [], app = {}, created = null,\n} = {}) {\n  const timeUs = cfg.time_us || 84;\n  return {\n    format: 'pprec',\n    version: FORMAT_VERSION,\n    created: created || new Date().toISOString(),\n    app: { name: 'PowerProfiler recorder', stage: 3, ...app },\n    device,\n    cfg: {\n      time_us: timeUs,\n      clk_khz: cfg.clk_khz || 1300,\n      pktcnt: cfg.pktcnt || 20,\n      mode: cfg.mode || 'pairs24+dio',\n      group_bytes: 7,\n      pairs_per_block: Math.floor((cfg.pktcnt || 20) / 2),\n      pairs_per_s: cfg.pairs_per_s || 1e6 / (2 * timeUs),\n      ...cfg,\n    },\n    calib,\n    counts: { pairs: 0, blocks: 0, ...loss },\n    events,\n  };\n}\n\nObject.assign(exports, {\"MAGIC\":MAGIC,\"FORMAT_VERSION\":FORMAT_VERSION,\"DEFAULT_HEADER_BYTES\":DEFAULT_HEADER_BYTES,\"HEADER_PREFIX_BYTES\":HEADER_PREFIX_BYTES,\"defaultCalibration\":defaultCalibration,\"buildHeader\":buildHeader,\"serializeParts\":serializeParts,\"serializeToBlob\":serializeToBlob,\"readHeader\":readHeader,\"RecordFile\":RecordFile,\"openRecord\":openRecord,\"makeMeta\":makeMeta});\n},\n\"viewport.js\": function(exports, require) {\n\n/**\n * Viewport (Этап 4): окно просмотра в парах + операции zoom/pan/follow.\n *\n * Чистая математика без DOM — проверяется в Node. Окно задаётся в индексах пар [from, to);\n * время получается делением на pairsPerSecond из заголовка записи/конфигурации.\n */\n\nclass Viewport {\n  /**\n   * @param {object} [opts]\n   * @param {number} [opts.pairs=0]            всего пар в источнике\n   * @param {number} [opts.pairsPerSecond=1000]\n   * @param {number} [opts.minSpan=8]          минимальная ширина окна в парах (иначе «зум в бесконечность»)\n   */\n  constructor(opts = {}) {\n    this.pairs = opts.pairs || 0;\n    this.startPair = opts.startPair || 0;\n    this.pairsPerSecond = opts.pairsPerSecond || 1000;\n    this.minSpan = opts.minSpan || 8;\n    this.followLatest = false;\n    this.from = 0;\n    this.to = Math.max(this.minSpan, this.pairs || this.minSpan);\n  }\n\n  get span() {\n    return this.to - this.from;\n  }\n\n  get duration() {\n    return this.span / this.pairsPerSecond;\n  }\n\n  get startTime() {\n    return this.from / this.pairsPerSecond;\n  }\n\n  get endTime() {\n    return this.to / this.pairsPerSecond;\n  }\n\n  /** Обновить общее число пар (при записи растёт). */\n  setPairs(n, { keepSpan = true, startPair = this.startPair } = {}) {\n    const prev = this.pairs;\n    const oldFrom = this.from, oldTo = this.to;\n    this.pairs = Math.max(startPair, n);\n    this.startPair = Math.max(0, startPair);\n    if (!keepSpan || prev === 0) {\n      this.from = this.startPair;\n      this.to = Math.max(this.startPair + this.minSpan, this.pairs);\n    } else if (this.followLatest) this.followTick();\n    else if (oldFrom < this.startPair) {\n      this.from = this.startPair;\n      this.to = Math.min(this.pairs, Math.max(this.startPair + this.minSpan, oldTo));\n    }\n    this.clamp();\n    return { evicted: oldFrom < this.startPair, fullyEvicted: oldTo <= this.startPair };\n  }\n\n  setRange(from, to) {\n    this.from = from;\n    this.to = to;\n    this.clamp();\n  }\n\n  /** Показать всё. */\n  fit() {\n    this.from = this.startPair;\n    this.to = Math.max(this.startPair + this.minSpan, this.pairs);\n    this.followLatest = false;\n  }\n\n  /** Зум к точке (в пикселях): factor > 1 — приблизить. */\n  zoomAt(pixelX, factor, width) {\n    const span = this.span;\n    const anchor = this.from + (pixelX / Math.max(1, width)) * span;\n    let newSpan = span / factor;\n    newSpan = Math.max(this.minSpan, Math.min(Math.max(this.pairs, this.minSpan), newSpan));\n    const ratio = (anchor - this.from) / Math.max(1e-9, span);\n    this.from = anchor - ratio * newSpan;\n    this.to = this.from + newSpan;\n    this.clamp();\n  }\n\n  /** Сдвиг окна на dx пикселей (тянем вправо — окно едет влево по данным). */\n  panByPixels(dx, width) {\n    const shift = -(dx / Math.max(1, width)) * this.span;\n    this.from += shift;\n    this.to += shift;\n    this.clamp();\n  }\n\n  /** Сдвиг на долю ширины (для кнопок/клавиатуры). */\n  panByFraction(fraction) {\n    const shift = fraction * this.span;\n    this.from += shift;\n    this.to += shift;\n    this.clamp();\n  }\n\n  setFollowLatest(on) {\n    this.followLatest = !!on;\n    if (this.followLatest) this.followTick();\n  }\n\n  /** При включённом follow: держим правый край на последних данных. */\n  followTick() {\n    if (!this.followLatest) return;\n    const span = this.span;\n    this.to = Math.max(this.startPair + this.minSpan, this.pairs);\n    this.from = this.to - span;\n    this.clamp();\n  }\n\n  clamp() {\n    const lower = this.startPair;\n    const upper = Math.max(this.pairs, lower + this.minSpan);\n    const total = upper - lower;\n    if (this.to - this.from < this.minSpan) this.to = this.from + this.minSpan;\n    if (this.to - this.from > total) this.to = this.from + total;\n    if (this.from < lower) { this.to += lower - this.from; this.from = lower; }\n    if (this.to > upper) { this.from -= this.to - upper; this.to = upper; if (this.from < lower) this.from = lower; }\n    return this;\n  }\n\n  /** Индекс пары по координате X. */\n  xToPair(x, width) {\n    return this.from + (x / Math.max(1, width)) * this.span;\n  }\n\n  /** Координата X по индексу пары. */\n  pairToX(index, width) {\n    return ((index - this.from) / this.span) * width;\n  }\n\n  /** Сколько пар на пиксель. */\n  pairsPerPixel(width) {\n    return this.span / Math.max(1, width);\n  }\n\n  get state() {\n    return {\n      from: this.from, to: this.to, span: this.span,\n      pairs: this.pairs, startPair: this.startPair, followLatest: this.followLatest,\n      startTime: this.startTime, endTime: this.endTime,\n    };\n  }\n}\n\nObject.assign(exports, {\"Viewport\":Viewport});\n},\n\"render.js\": function(exports, require) {\nconst { buildColumns } = require(\"lod.js\");\n/**\n * Отрисовка (Этап 4): min/max-энвелопа U и I, дорожки DIO, обзор, оси, курсор, маркеры событий.\n *\n * Стоимость кадра зависит от числа пикселей (колонок) и выбранного уровня LOD, а не от длины\n * записи: данные готовит `buildColumns` (lod.js), здесь — только рисование.\n *\n * Раскладка по вертикали (доли высоты):\n *   раздельные панели (по умолчанию): U 0.00…0.30, I 0.32…0.62 — графики не накладываются;\n *   режим наложения (`overlay`): одна панель 0.00…0.62 с общей шкалой;\n *   дорожки DIO 0.62…0.86; обзор всей записи 0.88…1.00.\n *\n * Дорожки DIO: ровный уровень рисуется линией (даже если в колонке менялись ДРУГИЕ линии),\n * а метка активности ставится только там, где менялась именно эта линия (`dioChangedMask`).\n * Поэтому линия, стоящая в 1, выглядит линией, а не «зубцами».\n */\n\n\nconst COL_BG = '#101215';\nconst COL_GRID = '#23272e';\nconst COL_TEXT = '#8b95a1';\nconst COL_U = '#4fa3ff';\nconst COL_I = '#ffb04f';\nconst COL_DIO_ON = '#5fd38d';\nconst COL_DIO_ACT = '#2f6b4a';\nconst COL_DIO_MIX = '#7ee0ff';\nconst COL_SEL = '#4fa3ff';\nconst COL_CLIP = '#ff6f6f';\n\n// Одна панель для U и I (как просил пользователь), внутри — две полосы, чтобы графики\n// не накладывались друг на друга; в режиме наложения полосы сливаются в одну.\nconst PANEL_TOP = 0.00;\nconst PANEL_BOTTOM = 0.66;\nconst U_BAND = { top: 0.00, bottom: 0.305 };\nconst I_BAND = { top: 0.345, bottom: 0.66 };\nconst DIO_TOP = 0.68;\nconst DIO_BOTTOM = 0.88;\nconst OVERVIEW_TOP = 0.905;\nconst OVERVIEW_BOTTOM = 1.0;\n\n/**\n * Квантили через quickselect: O(n) в среднем и без потери точности на выбросах\n * (гистограмма с равномерными бинами «размывала» диапазон, если в данных есть одиночный выброс).\n * Возвращает [lo, qLo, qHi, hi].\n */\nfunction quantilesFast(arr, qLo, qHi) {\n  const n = arr.length;\n  if (!n) return [null, null, null, null];\n  let lo = Infinity, hi = -Infinity;\n  for (let i = 0; i < n; i++) {\n    const v = arr[i];\n    if (v < lo) lo = v;\n    if (v > hi) hi = v;\n  }\n  if (hi === lo) return [lo, lo, hi, hi];\n  const a = Float64Array.from(arr);\n  const kth = (k) => {\n    let left = 0, right = n - 1;\n    while (left < right) {\n      const pivot = a[(left + right) >> 1];\n      let i = left, j = right;\n      while (i <= j) {\n        while (a[i] < pivot) i++;\n        while (a[j] > pivot) j--;\n        if (i <= j) {\n          const t = a[i]; a[i] = a[j]; a[j] = t;\n          i++; j--;\n        }\n      }\n      if (k <= j) right = j;\n      else if (k >= i) left = i;\n      else break;\n    }\n    return a[Math.min(n - 1, Math.max(0, k))];\n  };\n  const kLo = Math.max(0, Math.min(n - 1, Math.round(qLo * (n - 1))));\n  const kHi = Math.max(0, Math.min(n - 1, Math.round(qHi * (n - 1))));\n  return [lo, kth(kLo), kth(kHi), hi];\n}\n\n/**\n * Шкалы отображения для колонок кадра.\n *\n * Используются квантили (по умолчанию 0,5 % и 99,5 %), а не абсолютные min/max: одиночный\n * выброс (например, сбойное чтение) иначе «схлопывает» полезный сигнал в одну линию.\n * Полные min/max остаются в метриках, а обрезанные значения помечаются `clipped`.\n */\nfunction computeScales(cols, calib, { overlay = false, clip = 0.005 } = {}) {\n  const uVals = [];\n  const iVals = [];\n  for (let c = 0; c < cols.columns; c++) {\n    if (cols.minU[c] === 0x7FFFFFFF) continue;\n    uVals.push(cols.minU[c] * calib.k_bus_mv_per_code, cols.maxU[c] * calib.k_bus_mv_per_code);\n    iVals.push(cols.minI[c] * calib.k_shunt_ma_per_code, cols.maxI[c] * calib.k_shunt_ma_per_code);\n  }\n  const pad = (lo, hi) => {\n    if (lo === null || hi === null) return [0, 1];\n    const d = Math.max(1e-9, hi - lo);\n    return [lo - d * 0.06, hi + d * 0.06];\n  };\n  const [uLo, uq0, uq1, uHi] = quantilesFast(uVals, clip, 1 - clip);\n  const [iLo, iq0, iq1, iHi] = quantilesFast(iVals, clip, 1 - clip);\n  const uFull = uVals.length ? [uLo, uHi] : [0, 1];\n  const iFull = iVals.length ? [iLo, iHi] : [0, 1];\n  const [ua, ub] = pad(uq0, uq1);\n  const [ia, ib] = pad(iq0, iq1);\n  const res = {\n    u: { a: ua, b: ub, full: uFull, clipped: uFull[0] < ua - 1e-9 || uFull[1] > ub + 1e-9 },\n    i: { a: ia, b: ib, full: iFull, clipped: iFull[0] < ia - 1e-9 || iFull[1] > ib + 1e-9 },\n    overlay: null,\n  };\n  if (overlay) {\n    const lo = Math.min(ua, ia);\n    const hi = Math.max(ub, ib);\n    res.overlay = { a: lo, b: hi, clipped: res.u.clipped || res.i.clipped };\n  }\n  return res;\n}\n\nfunction computeRendererScales(cols, calib, { overlay = false } = {}) {\n  return computeScales(cols, calib, { overlay, clip: cols.absolute ? 0 : 0.005 });\n}\n\n/**\n * Модель дорожки DIO для отрисовки (чистая функция — тестируется без canvas).\n *\n * Возвращает:\n *   levels   — отрезки ровного уровня [{x0, x1, on}] (линия на верху/внизу дорожки);\n *   activity — метки активности [{x, ever, always, changed}] там, где менялась ИМЕННО эта линия.\n *\n * В точном режиме (на колонку ≤ 1 пары) рисуется настоящий уровень по `dioExact` — меток\n * активности нет, иначе тонкая метка рядом с широкой ступенькой выглядела бы как «зубцы».\n */\nfunction dioLaneModel(cols, bit) {\n  const mask = 1 << bit;\n  const levels = [];\n  const activity = [];\n\n  if (cols.raw && cols.step <= 1 && cols.dioExact) {\n    let run = null;\n    for (let c = 0; c < cols.columns; c++) {\n      if (cols.dioExactValid && !cols.dioExactValid[c]) { run = null; continue; }\n      const on = (cols.dioExact[c] & mask) !== 0;\n      if (run && run.on === on) run.x1 = c;\n      else { run = { x0: c, x1: c, on }; levels.push(run); }\n    }\n    return { levels, activity };\n  }\n\n  let run = null;\n  for (let c = 0; c < cols.columns; c++) {\n    const ever = (cols.dioOr[c] & mask) !== 0;\n    const always = (cols.dioAnd[c] & mask) !== 0;\n    const changed = (cols.dioChangedMask[c] & mask) !== 0;\n    if (!changed) {\n      // уровень не менялся в колонке → ровная линия (даже если менялись другие линии)\n      if (run && run.on === ever) run.x1 = c;\n      else { run = { x0: c, x1: c, on: ever }; levels.push(run); }\n    } else {\n      run = null;\n      activity.push({ x: c, ever, always, changed: true });\n    }\n  }\n  return { levels, activity };\n}\n\nclass ChartRenderer {\n  /**\n   * @param {HTMLCanvasElement|OffscreenCanvas} canvas\n   * @param {object} opts\n   * @param {{u:Function,i:Function,dio:Function,length:number}} opts.source\n   * @param {import('./lod.js').LodPyramid} opts.pyramid\n   * @param {object} opts.calib\n   */\n  constructor(canvas, { source, pyramid, calib, dpr = 1 } = {}) {\n    this.canvas = canvas;\n    this.ctx = canvas.getContext('2d');\n    this.source = source;\n    this.pyramid = pyramid;\n    this.calib = calib || { k_bus_mv_per_code: 0.01220703125, k_shunt_ma_per_code: 0.00001953125 };\n    this.dpr = dpr;\n    this.overlay = false;\n    this.showDio = true;\n    this.showPoints = true;   // точки реальных отсчётов\n    this.showRange = true;    // размах min…max фоном\n    this.showGrid = true;     // сетка значений (точечная, чтобы не путалась со следом)\n    this.events = [];\n    this.lastFrame = null;\n    this.cursor = null;\n    this.width = 800;\n    this.height = 420;\n  }\n\n  resize(cssWidth, cssHeight, dpr = this.dpr) {\n    this.dpr = dpr;\n    this.width = cssWidth;\n    this.height = cssHeight;\n    this.canvas.width = Math.max(1, Math.round(cssWidth * dpr));\n    this.canvas.height = Math.max(1, Math.round(cssHeight * dpr));\n    if (this.canvas.style) {\n      this.canvas.style.width = cssWidth + 'px';\n      this.canvas.style.height = cssHeight + 'px';\n    }\n    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);\n  }\n\n  /** Границы областей в CSS-пикселях: одна панель, внутри — полосы U и I. */\n  get layout() {\n    const h = this.height;\n    const panel = { top: h * PANEL_TOP, bottom: h * PANEL_BOTTOM };\n    return {\n      panel,\n      u: this.overlay ? panel : { top: h * U_BAND.top, bottom: h * U_BAND.bottom },\n      i: this.overlay ? null : { top: h * I_BAND.top, bottom: h * I_BAND.bottom },\n      dividerY: h * ((U_BAND.bottom + I_BAND.top) / 2),\n      plot: panel,\n      dio: { top: h * DIO_TOP, bottom: h * DIO_BOTTOM },\n      overview: { top: h * OVERVIEW_TOP, bottom: h * OVERVIEW_BOTTOM },\n    };\n  }\n\n  draw(viewport, opts = {}) {\n    const t0 = performance.now();\n    const columns = Math.max(2, Math.floor(opts.columns || this.width || 800));\n    const from = Math.max(this.source.start || 0, Math.floor(viewport.from));\n    const to = Math.min(this.source.length, Math.ceil(viewport.to));\n    const cols = from < to ? buildColumns(this.pyramid, this.source, { from, to, columns }) : null;\n    const t1 = performance.now();\n    this._paint(viewport, cols, { ...opts, columns });\n    const t2 = performance.now();\n    this.lastFrame = {\n      columns, level: cols ? cols.level : -1, raw: cols ? cols.raw : false,\n      from, to, buildMs: t1 - t0, drawMs: t2 - t1, totalMs: t2 - t0,\n      pairs: cols ? cols.filled : 0,\n      // сколько пар приходится на колонку: 1 = «каждая точка — реальный отсчёт»\n      pairsPerColumn: cols ? cols.step : 0,\n      exact: !!cols && cols.step <= 1,\n      dots: !!(cols && this.showPoints && cols.step <= 0.34),\n    };\n    return this.lastFrame;\n  }\n\n  _paint(viewport, cols, opts) {\n    const ctx = this.ctx;\n    const w = this.width;\n    const h = this.height;\n    const L = this.layout;\n\n    ctx.fillStyle = COL_BG;\n    ctx.fillRect(0, 0, w, h);\n    // одна панель: рамка и разделитель полос U/I (в режиме наложения разделителя нет)\n    ctx.strokeStyle = COL_GRID;\n    ctx.lineWidth = 1;\n    ctx.beginPath();\n    ctx.moveTo(0.5, L.panel.top + 0.5);\n    ctx.lineTo(w - 0.5, L.panel.top + 0.5);\n    ctx.moveTo(0.5, L.panel.bottom - 0.5);\n    ctx.lineTo(w - 0.5, L.panel.bottom - 0.5);\n    if (L.i) {\n      ctx.moveTo(0.5, Math.round(L.dividerY) + 0.5);\n      ctx.lineTo(w - 0.5, Math.round(L.dividerY) + 0.5);\n    }\n    ctx.stroke();\n    if (L.i) { this._grid(L.u.top, L.u.bottom); this._grid(L.i.top, L.i.bottom); }\n    else this._grid(L.panel.top, L.panel.bottom);\n\n    if (!cols || cols.filled === 0) {\n      ctx.fillStyle = COL_TEXT;\n      ctx.font = '12px \"Segoe UI\", sans-serif';\n      ctx.fillText(this.source.length === 0 ? 'нет данных — начните запись или откройте файл'\n                                            : 'в окне нет данных', 10, L.u.top + 20);\n      return;\n    }\n\n    const prof = this.profile = {};\n    let t = performance.now();\n    const scales = computeRendererScales(cols, this.calib, { overlay: this.overlay });\n    prof.scales = performance.now() - t;\n    t = performance.now();\n    if (this.overlay) {\n      this._envelope(cols, L.u, scales.overlay, scales, 'both');\n    } else {\n      this._envelope(cols, L.u, scales.u, scales, 'u');\n      if (L.i) this._envelope(cols, L.i, scales.i, scales, 'i');\n    }\n    prof.envelope = performance.now() - t;\n    t = performance.now();\n    if (L.i) this._timeAxis(viewport, L.dividerY);\n    prof.axis = performance.now() - t;\n    t = performance.now();\n    if (this.showDio) this._dioLanes(cols, L.dio);\n    prof.dio = performance.now() - t;\n    t = performance.now();\n    if (opts.withOverview !== false) this._overview(viewport, L.overview);\n    prof.overview = performance.now() - t;\n    this._events(viewport, L.plot);\n    this._cursorMark(L);\n  }\n\n  _grid(top, bottom) {\n    const ctx = this.ctx;\n    ctx.strokeStyle = COL_GRID;\n    ctx.lineWidth = 1;\n    ctx.beginPath();\n    for (let k = 0; k <= 2; k++) {\n      const y = Math.round(top + ((bottom - top) * k) / 2) + 0.5;\n      ctx.moveTo(0, y);\n      ctx.lineTo(this.width, y);\n    }\n    ctx.stroke();\n  }\n\n  /** Отрисовка панели: 'u', 'i' или 'both' (режим наложения). */\n  _envelope(cols, area, scale, scales, what) {\n    const ctx = this.ctx;\n    const y = (v) => area.bottom - ((v - scale.a) / Math.max(1e-12, scale.b - scale.a)) * (area.bottom - area.top);\n    const clip = (yy) => Math.max(area.top, Math.min(area.bottom, yy));\n    // Сетка значений с подписями: без них положение графика не с чем соотнести.\n    const ticks = 4;\n    const unit = what === 'i' ? 'мА' : 'мВ';\n    const digits = what === 'i' ? 4 : 1;\n    ctx.font = '10px Consolas, monospace';\n    ctx.textAlign = 'right';\n    for (let i = 0; i <= ticks; i++) {\n      const v = scale.a + ((scale.b - scale.a) * i) / ticks;\n      const yy = Math.round(y(v)) + 0.5;\n      if (yy < area.top || yy > area.bottom) continue;\n      if (this.showGrid) {\n        // точечная сетка: сплошные линии путались со следом (принимались за «полки»)\n        ctx.fillStyle = 'rgba(255,255,255,0.10)';\n        for (let x = 2; x < this.width; x += 6) ctx.fillRect(x, yy, 2, 1);\n      }\n      const label = v.toFixed(digits) + ' ' + unit;\n      const tw = ctx.measureText(label).width;\n      ctx.fillStyle = 'rgba(16,18,21,0.75)';\n      ctx.fillRect(this.width - tw - 8, yy - 11, tw + 6, 12);\n      ctx.fillStyle = 'rgba(160,170,180,0.95)';\n      ctx.fillText(label, this.width - 4, yy - 2);\n    }\n    ctx.textAlign = 'left';\n\n    // Главная линия — среднее (читается как обычный график), размах — фоном.\n    const drawSeries = (color, minArr, maxArr, meanArr, k) => {\n      const n = cols.columns;\n      // 1) размах (min…max) — очень светлой полосой: видно шум, но не мешает линии среднего\n      ctx.beginPath();\n      let started = false;\n      for (let c = 0; c < n; c++) {\n        if (minArr[c] === 0x7FFFFFFF) continue;\n        const yy = clip(y(minArr[c] * k));\n        if (!started) { ctx.moveTo(c + 0.5, yy); started = true; } else ctx.lineTo(c + 0.5, yy);\n      }\n      for (let c = n - 1; c >= 0; c--) {\n        if (maxArr[c] === 0x7FFFFFFF) continue;\n        ctx.lineTo(c + 0.5, clip(y(maxArr[c] * k)));\n      }\n      if (started && this.showRange) {\n        ctx.closePath();\n        ctx.fillStyle = color;\n        ctx.globalAlpha = 0.14;\n        ctx.fill();\n        ctx.globalAlpha = 1;\n      }\n      // 2) линия среднего — основной след (соединяет отсчёты)\n      ctx.strokeStyle = color;\n      ctx.lineWidth = 1.5;\n      ctx.beginPath();\n      started = false;\n      for (let c = 0; c < n; c++) {\n        if (meanArr[c] === 0x7FFFFFFF || (meanArr[c] === 0 && minArr[c] === 0x7FFFFFFF)) continue;\n        const yy = clip(y(meanArr[c] * k));\n        if (!started) { ctx.moveTo(c + 0.5, yy); started = true; } else ctx.lineTo(c + 0.5, yy);\n      }\n      ctx.stroke();\n      // 3) точки реальных отсчётов — только когда между отсчётами есть место по горизонтали:\n      //    step = пар на колонку, значит расстояние между отсчётами = 1/step пикселей.\n      //    При step > 1 в колонке уже агрегат (не отдельный отсчёт) — точки не рисуем.\n      if (this.showPoints && cols.step <= 0.34) {\n        const r = (1 / cols.step) >= 10 ? 2 : 1;   // полуразмер маркера\n        ctx.fillStyle = color;\n        for (let c = 0; c < n; c++) {\n          if (meanArr[c] === 0x7FFFFFFF || (meanArr[c] === 0 && minArr[c] === 0x7FFFFFFF)) continue;\n          const yy = Math.round(clip(y(meanArr[c] * k)));\n          const xx = Math.round(c + 0.5);\n          ctx.fillRect(xx - r, yy - r, r * 2 + 1, r * 2 + 1);\n        }\n      }\n    };\n    if (what === 'u' || what === 'both') {\n      drawSeries(COL_U, cols.minU, cols.maxU, cols.meanU, this.calib.k_bus_mv_per_code);\n    }\n    if (what === 'i' || what === 'both') {\n      drawSeries(COL_I, cols.minI, cols.maxI, cols.meanI, this.calib.k_shunt_ma_per_code);\n    }\n\n    // подписи полос (с тёмной подложкой, чтобы читались поверх графика)\n    ctx.font = '11px Consolas, monospace';\n    const labels = [];\n    if (what === 'u' || what === 'both') {\n      labels.push({ text: `U ${scale.a.toFixed(1)}…${scale.b.toFixed(1)} мВ`, color: COL_U });\n    }\n    if (what === 'i' || what === 'both') {\n      labels.push({ text: `I ${scale.a.toFixed(4)}…${scale.b.toFixed(4)} мА`, color: COL_I });\n    }\n    if (scale.clipped) {\n      const full = what === 'i' ? scales.i.full : scales.u.full;\n      labels.push({ text: `обрезано (полный ${full[0].toFixed(1)}…${full[1].toFixed(1)})`, color: COL_CLIP });\n    }\n    if (what === 'both') labels.push({ text: 'наложение U и I на общей шкале', color: COL_TEXT });\n    let ly = area.top + 13;\n    for (const lb of labels) {\n      const tw = ctx.measureText(lb.text).width;\n      ctx.fillStyle = 'rgba(16,18,21,0.78)';\n      ctx.fillRect(4, ly - 10, tw + 8, 13);\n      ctx.fillStyle = lb.color;\n      ctx.fillText(lb.text, 8, ly);\n      ly += 14;\n    }\n  }\n\n  /** Дорожки DIO: ровные уровни линиями, метки активности — только для своей линии. */\n  /** Ось времени: подписи в разделителе полос + лёгкие вертикальные линии по панели. */\n  _timeAxis(viewport, y) {\n    const ctx = this.ctx;\n    const w = this.width;\n    const span = viewport.duration;\n    if (!(span > 0)) return;\n    const targets = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 300];\n    let step = targets[targets.length - 1];\n    for (const t of targets) {\n      if (span / t <= 8) { step = t; break; }\n    }\n    const t0 = Math.ceil(viewport.startTime / step) * step;\n    ctx.font = '10px Consolas, monospace';\n    ctx.textAlign = 'center';\n    ctx.strokeStyle = 'rgba(255,255,255,0.05)';\n    for (let t = t0; t <= viewport.endTime + 1e-9; t += step) {\n      const x = Math.round(viewport.pairToX(t * viewport.pairsPerSecond, w)) + 0.5;\n      ctx.beginPath();\n      ctx.moveTo(x, this.layout.panel.top);\n      ctx.lineTo(x, this.layout.panel.bottom);\n      ctx.stroke();\n      const label = step < 1 ? t.toFixed(3) + ' с' : t.toFixed(step < 10 ? 1 : 0) + ' с';\n      const tw = ctx.measureText(label).width;\n      ctx.fillStyle = 'rgba(16,18,21,0.8)';\n      ctx.fillRect(x - tw / 2 - 3, y - 9, tw + 6, 12);\n      ctx.fillStyle = 'rgba(160,170,180,0.95)';\n      ctx.fillText(label, x, y + 1);\n    }\n    ctx.textAlign = 'left';\n  }\n\n  _dioLanes(cols, area) {\n    const ctx = this.ctx;\n    const lanes = 8;\n    const laneH = (area.bottom - area.top) / lanes;\n    ctx.font = '9px Consolas, monospace';\n    for (let bit = 0; bit < lanes; bit++) {\n      const yTop = area.top + bit * laneH;\n      const yHigh = yTop + laneH * 0.18;\n      const yLow = yTop + laneH * 0.82;\n      ctx.strokeStyle = COL_GRID;\n      ctx.beginPath();\n      ctx.moveTo(0, Math.round(yTop) + 0.5);\n      ctx.lineTo(this.width, Math.round(yTop) + 0.5);\n      ctx.stroke();\n      ctx.fillStyle = COL_TEXT;\n      ctx.fillText('D' + bit, 3, yTop + laneH - 2);\n\n      const model = dioLaneModel(cols, bit);\n      // ровные уровни — линиями (как в логическом анализаторе)\n      ctx.strokeStyle = COL_DIO_ON;\n      ctx.lineWidth = 1;\n      ctx.beginPath();\n      let prev = null;\n      for (const seg of model.levels) {\n        const yy = seg.on ? yHigh : yLow;\n        if (prev !== null && prev.on !== seg.on) {\n          ctx.lineTo(seg.x0 + 0.5, prev.y);        // вертикальный фронт\n        }\n        ctx.moveTo(seg.x0 + 0.5, yy);\n        ctx.lineTo(seg.x1 + 1.5, yy);\n        prev = { on: seg.on, y: yy };\n      }\n      ctx.stroke();\n      // метки активности: тонкая вертикальная чёрточка в середине дорожки\n      // (во всю высоту дорожки они сливались в сплошные блоки и не читались)\n      const actTop = yTop + laneH * 0.34;\n      const actH = Math.max(2, laneH * 0.32);\n      for (const act of model.activity) {\n        ctx.fillStyle = act.always ? COL_DIO_ON : (act.ever ? COL_DIO_MIX : COL_DIO_ACT);\n        ctx.fillRect(act.x, actTop, 1, actH);\n      }\n    }\n  }\n\n  _overview(viewport, area) {\n    const ctx = this.ctx;\n    const w = this.width;\n    const total = this.source.length;\n    const first = this.source.start || 0;\n    ctx.fillStyle = '#0b0d10';\n    ctx.fillRect(0, area.top, w, area.bottom - area.top);\n    if (total > first) {\n      // Обзор: всегда через LOD (иначе на короткой записи он читал бы все сырые пары каждый кадр).\n      const ovCols = Math.max(2, Math.floor(w / 2));   // обзор — полоска, лишняя детализация не нужна\n      const cols = buildColumns(this.pyramid, this.source,\n        { from: first, to: total, columns: ovCols, forceLod: true });\n      let uMin = Infinity, uMax = -Infinity;\n      for (let c = 0; c < cols.columns; c++) {\n        if (cols.minU[c] === 0x7FFFFFFF) continue;\n        if (cols.minU[c] < uMin) uMin = cols.minU[c];\n        if (cols.maxU[c] > uMax) uMax = cols.maxU[c];\n      }\n      if (isFinite(uMin)) {\n        const h = area.bottom - area.top;\n        const y = (v) => area.bottom - ((v - uMin) / Math.max(1e-9, uMax - uMin)) * h;\n        ctx.strokeStyle = COL_U;\n        ctx.beginPath();\n        const px = w / cols.columns;\n        for (let c = 0; c < cols.columns; c++) {\n          if (cols.minU[c] === 0x7FFFFFFF) continue;\n          ctx.moveTo(c * px + 0.5, y(cols.minU[c]));\n          ctx.lineTo(c * px + 0.5, y(cols.maxU[c]));\n        }\n        ctx.stroke();\n      }\n      const x0 = viewport.pairToX(viewport.from, w);\n      const x1 = viewport.pairToX(viewport.to, w);\n      ctx.strokeStyle = COL_SEL;\n      ctx.lineWidth = 1;\n      ctx.strokeRect(Math.max(0, x0) + 0.5, area.top + 0.5,\n                     Math.max(2, Math.min(w, x1) - Math.max(0, x0) - 1), area.bottom - area.top - 1);\n    }\n    ctx.fillStyle = COL_TEXT;\n    ctx.font = '10px Consolas, monospace';\n    ctx.fillText('обзор всей записи', 4, area.bottom - 2);\n  }\n\n  _events(viewport, area) {\n    if (!this.events || this.events.length === 0) return;\n    const ctx = this.ctx;\n    const pps = viewport.pairsPerSecond;\n    ctx.strokeStyle = 'rgba(255,255,255,0.35)';\n    ctx.beginPath();\n    for (const ev of this.events) {\n      const pair = (ev.tSeconds != null ? ev.tSeconds : (ev.t || 0) / 1000) * pps;\n      if (pair < viewport.from || pair > viewport.to) continue;\n      const x = Math.round(viewport.pairToX(pair, this.width)) + 0.5;\n      ctx.moveTo(x, area.top);\n      ctx.lineTo(x, area.bottom);\n    }\n    ctx.stroke();\n  }\n\n  _cursorMark(L) {\n    if (!this.cursor) return;\n    const ctx = this.ctx;\n    ctx.strokeStyle = 'rgba(255,255,255,0.25)';\n    ctx.beginPath();\n    ctx.moveTo(Math.round(this.cursor.x) + 0.5, L.plot.top);\n    ctx.lineTo(Math.round(this.cursor.x) + 0.5, L.plot.bottom);\n    ctx.stroke();\n  }\n\n  sampleAt(pairIndex) {\n    if (this.source.length === 0) return null;\n    const idx = Math.max(this.source.start || 0, Math.min(this.source.length - 1, Math.round(pairIndex)));\n    return {\n      pair: idx,\n      u: this.source.u(idx), i: this.source.i(idx), dio: this.source.dio(idx),\n      u_mV: this.source.u(idx) * this.calib.k_bus_mv_per_code,\n      i_mA: this.source.i(idx) * this.calib.k_shunt_ma_per_code,\n    };\n  }\n}\n\nconst COLORS = { COL_BG, COL_GRID, COL_TEXT, COL_U, COL_I, COL_DIO_ON, COL_DIO_ACT, COL_DIO_MIX, COL_SEL };\n\nObject.assign(exports, {\"computeScales\":computeScales,\"computeRendererScales\":computeRendererScales,\"dioLaneModel\":dioLaneModel,\"ChartRenderer\":ChartRenderer,\"COLORS\":COLORS});\n},\n\"metrics.js\": function(exports, require) {\n\n/**\n * Метрики окна и всей записи (Этап 4).\n *\n * Требование плана: «для точных min/max обрабатывать неполные граничные LOD-бакеты».\n * Поэтому экстремумы считаются так:\n *   * края окна (частично попавшие бакеты) читаются по СЫРЫМ парам — точно;\n *   * середина берётся из LOD-бакетов, целиком попавших в окно (их min/max уже точны);\n *   * если окно меньше двух бакетов, всё считается по сырым парам.\n * Результат совпадает с brute-force при любой длине записи (проверено тестами).\n *\n * Средние значения в пирамиде не хранятся: `avgU/avgI` считаются по сырым парам окна\n * (O(длины окна)) и только когда их явно запросили — per-frame они не нужны.\n */\n\n/** Точные метрики диапазона [from, to) по сырым парам. */\nfunction rawMetrics(source, from, to) {\n  let minU = null, maxU = null, minI = null, maxI = null;\n  let sumU = 0, sumI = 0, n = 0;\n  let dioOr = 0, dioAnd = 0xFF, dioChanges = 0;\n  let minUAt = -1, maxUAt = -1, minIAt = -1, maxIAt = -1;\n  const start = Math.max(source.start || 0, Math.floor(from));\n  const end = Math.min(source.length, Math.ceil(to));\n  // Смена маски считается на паре k, если mask(k) != mask(k-1). Для диапазона, начинающегося\n  // не с нуля, «предыдущей» считается пара start-1 — та же семантика, что в LOD-пирамиде,\n  // иначе суммы по бакетам не совпадали бы с brute-force на границах диапазонов.\n  let prevDio = start > (source.start || 0) && start < source.length ? source.dio(start - 1) : null;\n  for (let k = start; k < end; k++) {\n    const u = source.u(k), i = source.i(k), d = source.dio(k);\n    if (minU === null || u < minU) { minU = u; minUAt = k; }\n    if (maxU === null || u > maxU) { maxU = u; maxUAt = k; }\n    if (minI === null || i < minI) { minI = i; minIAt = k; }\n    if (maxI === null || i > maxI) { maxI = i; maxIAt = k; }\n    sumU += u; sumI += i; n++;\n    dioOr |= d;\n    dioAnd &= d;\n    if (prevDio !== null && prevDio !== d) dioChanges++;\n    prevDio = d;\n  }\n  return {\n    pairs: n, minU, maxU, minI, maxI,\n    avgU: n ? sumU / n : null, avgI: n ? sumI / n : null,\n    minUAt, maxUAt, minIAt, maxIAt,\n    dioOr, dioAnd: n ? dioAnd : 0, dioChanges,\n    exact: true,\n  };\n}\n\n/**\n * Точные экстремумы и активность DIO для окна [from, to) — быстро, по пирамиде + сырые края.\n * @returns {{pairs:number,minU,maxU,minI,maxI,minUAt,maxUAt,minIAt,maxIAt,dioOr,dioAnd,dioChanges,exact:boolean,level:number}}\n */\nfunction windowExtrema(pyramid, source, from, to) {\n  if (pyramid.absolute) {\n    const m = pyramid.query(source, Math.max(source.start, Math.floor(from)), Math.min(source.length, Math.ceil(to)));\n    return { ...m, minUAt: -1, maxUAt: -1, minIAt: -1, maxIAt: -1, exact: true, level: -1 };\n  }\n  from = Math.max(0, Math.floor(from));\n  to = Math.min(source.length, Math.ceil(to));\n  if (to <= from) {\n    return { pairs: 0, minU: null, maxU: null, minI: null, maxI: null, minUAt: -1, maxUAt: -1,\n             minIAt: -1, maxIAt: -1, dioOr: 0, dioAnd: 0, dioChanges: 0, exact: true, level: -1 };\n  }\n\n  let level = -1;\n  for (let k = pyramid.levels.length - 1; k >= 0; k--) {\n    if (pyramid.bucketPairs(k) * 2 <= (to - from) && pyramid.levels[k].capacity > 0) { level = k; break; }\n  }\n  if (level < 0) {\n    const m = rawMetrics(source, from, to);\n    return { ...m, level: -1 };\n  }\n\n  const bp = pyramid.bucketPairs(level);\n  const l = pyramid.levels[level];\n  const firstFull = Math.ceil(from / bp);\n  const lastFull = Math.floor(to / bp) - 1;\n  if (lastFull < firstFull) {\n    const m = rawMetrics(source, from, to);\n    return { ...m, level: -1 };\n  }\n\n  const headEnd = Math.min(firstFull * bp, to);\n  const tailStart = Math.max((lastFull + 1) * bp, from);\n  const head = rawMetrics(source, from, headEnd);\n  const tail = rawMetrics(source, tailStart, to);\n\n  let minU = null, maxU = null, minI = null, maxI = null;\n  let minUAt = -1, maxUAt = -1, minIAt = -1, maxIAt = -1;\n  let dioOr = 0, dioAnd = 0xFF, dioChanges = 0, n = 0;\n\n  const merge = (m) => {\n    if (!m || m.pairs === 0) return;\n    if (minU === null || m.minU < minU) { minU = m.minU; minUAt = m.minUAt; }\n    if (maxU === null || m.maxU > maxU) { maxU = m.maxU; maxUAt = m.maxUAt; }\n    if (minI === null || m.minI < minI) { minI = m.minI; minIAt = m.minIAt; }\n    if (maxI === null || m.maxI > maxI) { maxI = m.maxI; maxIAt = m.maxIAt; }\n    n += m.pairs;\n    dioOr |= m.dioOr;\n    dioAnd &= m.dioAnd;\n    dioChanges += m.dioChanges;\n  };\n  merge(head);\n\n  for (let b = firstFull; b <= lastFull && b < l.capacity; b++) {\n    if (l.minU[b] === 0xFFFFFFFF) continue;\n    if (minU === null || l.minU[b] < minU) { minU = l.minU[b]; minUAt = b * bp; }\n    if (maxU === null || l.maxU[b] > maxU) { maxU = l.maxU[b]; maxUAt = b * bp; }\n    if (minI === null || l.minI[b] < minI) { minI = l.minI[b]; minIAt = b * bp; }\n    if (maxI === null || l.maxI[b] > maxI) { maxI = l.maxI[b]; maxIAt = b * bp; }\n    dioOr |= l.dioOr[b];\n    dioAnd &= l.dioAnd[b];\n    dioChanges += l.dioChanges[b];\n    n += Math.min(bp, to - b * bp);\n  }\n  merge(tail);\n\n  return { pairs: n, minU, maxU, minI, maxI, minUAt, maxUAt, minIAt, maxIAt,\n           dioOr, dioAnd: n ? dioAnd : 0, dioChanges, exact: true, level };\n}\n\n/**\n * Метрики окна для панели интерфейса: экстремумы (точно, быстро) + средние (по сырым парам,\n * только если `withAvg` и окно не слишком большое).\n */\nfunction windowMetrics(pyramid, source, from, to, opts = {}) {\n  const ext = windowExtrema(pyramid, source, from, to);\n  const out = { ...ext, avgU: null, avgI: null, avgExact: false };\n  const maxPairsForAvg = opts.maxPairsForAvg ?? 2_000_000;\n  if (opts.withAvg && ext.pairs > 0 && ext.pairs <= maxPairsForAvg) {\n    const raw = rawMetrics(source, from, to);\n    out.avgU = raw.avgU;\n    out.avgI = raw.avgI;\n    out.avgExact = true;\n  }\n  return out;\n}\n\n/** Метрики всей записи (по верхнему уровню пирамиды) + перевод в физические величины. */\nfunction recordMetrics(pyramid, calib, source = null) {\n  const t = pyramid.absolute && source\n    ? pyramid.totalsFor(source, source.start, source.length)\n    : pyramid.totals;\n  const kb = calib ? calib.k_bus_mv_per_code : 0.01220703125;\n  const ki = calib ? calib.k_shunt_ma_per_code : 0.00001953125;\n  return {\n    ...t,\n    minU_mV: t.minU === null ? null : t.minU * kb,\n    maxU_mV: t.maxU === null ? null : t.maxU * kb,\n    minI_mA: t.minI === null ? null : t.minI * ki,\n    maxI_mA: t.maxI === null ? null : t.maxI * ki,\n  };\n}\n\nObject.assign(exports, {\"rawMetrics\":rawMetrics,\"windowExtrema\":windowExtrema,\"windowMetrics\":windowMetrics,\"recordMetrics\":recordMetrics});\n},\n\"ring.js\": function(exports, require) {\nconst { BYTES_PER_PAIR } = require(\"store.js\");\n\n/** Fixed-capacity chronological ring. Indices accepted by readers are buffer-local. */\nclass RingPairStore {\n  constructor(capacity) {\n    this.capacity = Math.max(1, Math.floor(capacity));\n    this.ud = new Uint32Array(this.capacity);\n    this.iv = new Int32Array(this.capacity);\n    this.count = 0;\n    this.startAbs = 0;\n    this.totalReceived = 0;\n    this.evicted = 0;\n    this.previousDio = null;\n  }\n  get length() { return this.count; }\n  get endAbs() { return this.totalReceived; }\n  get bytes() { return this.capacity * BYTES_PER_PAIR; }\n  get chunkCount() { return 1; }\n  append(u, i, dio) {\n    const abs = this.totalReceived++;\n    const slot = abs % this.capacity;\n    if (this.count < this.capacity) this.count++;\n    else { this.previousDio = this.ud[slot] >>> 24; this.startAbs++; this.evicted++; }\n    this.ud[slot] = (u & 0xffffff) | ((dio & 255) << 24);\n    this.iv[slot] = i;\n    return this.evicted;\n  }\n  _slot(local) {\n    if (local < 0 || local >= this.count) throw new RangeError('ring index outside retained data');\n    return (this.startAbs + local) % this.capacity;\n  }\n  u(k) { return this.ud[this._slot(k)] & 0xffffff; }\n  i(k) { return this.iv[this._slot(k)]; }\n  dio(k) { return this.ud[this._slot(k)] >>> 24; }\n  get(k) { return { u: this.u(k), i: this.i(k), dio: this.dio(k) }; }\n  parts() {\n    if (!this.count) return [];\n    const first = this.startAbs % this.capacity;\n    const n1 = Math.min(this.count, this.capacity - first);\n    const out = [{ count: n1, ud: this.ud.subarray(first, first + n1), iv: this.iv.subarray(first, first + n1) }];\n    if (n1 < this.count) out.push({ count: this.count - n1, ud: this.ud.subarray(0, this.count - n1), iv: this.iv.subarray(0, this.count - n1) });\n    return out;\n  }\n}\n\nconst BYTES_BUCKET = 48;\nfunction makeLevel(bucketPairs, slots) {\n  return { bucketPairs, capacity: slots, tag: new Float64Array(slots).fill(-1),\n    minU: new Uint32Array(slots).fill(0xffffffff), maxU: new Uint32Array(slots),\n    minI: new Int32Array(slots).fill(0x7fffffff), maxI: new Int32Array(slots).fill(-0x80000000),\n    meanU: new Uint32Array(slots), meanI: new Int32Array(slots), count: new Uint32Array(slots),\n    dioOr: new Uint8Array(slots), dioAnd: new Uint8Array(slots).fill(255),\n    dioChanges: new Uint32Array(slots), dioChangedMask: new Uint8Array(slots) };\n}\n\n/** Absolute-index bounded LOD; buckets are updated incrementally, never rebuilt per chunk. */\nclass RingLodPyramid {\n  constructor(capacity, { base = 64 } = {}) {\n    this.absolute = true;\n    this.base = base;\n    this.capacityPairs = Math.max(1, capacity);\n    const levels = Math.max(1, Math.ceil(Math.log2(this.capacityPairs / base)) + 2);\n    this.levels = Array.from({ length: levels }, (_v, k) => {\n      const bp = base * (2 ** k);\n      return makeLevel(bp, Math.ceil(this.capacityPairs / bp) + 3);\n    });\n    this.count = 0;\n    this.startAbs = 0;\n    this._lastDio = null;\n  }\n  get pairs() { return this.count; }\n  get depth() { return this.levels.length; }\n  get bytes() { return this.levels.reduce((n, l) => n + l.capacity * BYTES_BUCKET, 0); }\n  bucketPairs(level) { return this.base * (2 ** level); }\n  addPair(u, i, dio, absIndex = this.count) {\n    const d = dio & 255, changed = this._lastDio === null ? 0 : this._lastDio ^ d;\n    for (const l of this.levels) {\n      const bp = l.bucketPairs, start = Math.floor(absIndex / bp) * bp;\n      const slot = (start / bp) % l.capacity;\n      if (l.tag[slot] !== start) {\n        l.tag[slot] = start; l.minU[slot] = 0xffffffff; l.maxU[slot] = 0;\n        l.minI[slot] = 0x7fffffff; l.maxI[slot] = -0x80000000;\n        l.meanU[slot] = 0; l.meanI[slot] = 0; l.count[slot] = 0;\n        l.dioOr[slot] = 0; l.dioAnd[slot] = 255; l.dioChanges[slot] = 0; l.dioChangedMask[slot] = 0;\n      }\n      const n = ++l.count[slot];\n      if (u < l.minU[slot]) l.minU[slot] = u;\n      if (u > l.maxU[slot]) l.maxU[slot] = u;\n      if (i < l.minI[slot]) l.minI[slot] = i;\n      if (i > l.maxI[slot]) l.maxI[slot] = i;\n      l.meanU[slot] = n === 1 ? u : l.meanU[slot] + Math.round((u - l.meanU[slot]) / n);\n      l.meanI[slot] = n === 1 ? i : l.meanI[slot] + Math.round((i - l.meanI[slot]) / n);\n      l.dioOr[slot] |= d; l.dioAnd[slot] &= d;\n      if (changed) { l.dioChanges[slot]++; l.dioChangedMask[slot] |= changed; }\n    }\n    this.count = Math.max(this.count, absIndex + 1);\n    this._lastDio = d;\n  }\n  bucketAt(level, absIndex) {\n    const l = this.levels[level]; if (!l) return null;\n    const bp = l.bucketPairs, start = Math.floor(absIndex / bp) * bp, slot = (start / bp) % l.capacity;\n    if (l.tag[slot] !== start) return null;\n    return { start, slot, level, bucketPairs: bp, count: l.count[slot], minU: l.minU[slot], maxU: l.maxU[slot],\n      minI: l.minI[slot], maxI: l.maxI[slot], meanU: l.meanU[slot], meanI: l.meanI[slot],\n      dioOr: l.dioOr[slot], dioAnd: l.dioAnd[slot], dioChanges: l.dioChanges[slot], dioChangedMask: l.dioChangedMask[slot] };\n  }\n  query(source, from, to) {\n    let minU = 0xffffffff, maxU = 0, minI = 0x7fffffff, maxI = -0x80000000;\n    let sumU = 0, sumI = 0, n = 0, dioOr = 0, dioAnd = 255, dioChanges = 0, changedMask = 0;\n    const merge = (x) => {\n      if (!x || !x.count) return;\n      minU = Math.min(minU, x.minU); maxU = Math.max(maxU, x.maxU);\n      minI = Math.min(minI, x.minI); maxI = Math.max(maxI, x.maxI);\n      sumU += x.meanU * x.count; sumI += x.meanI * x.count; n += x.count;\n      dioOr |= x.dioOr; dioAnd &= x.dioAnd; dioChanges += x.dioChanges; changedMask |= x.dioChangedMask;\n    };\n    let k = from;\n    while (k < to) {\n      let part = null;\n      const rawHead = from === source.start && from % this.base === 0 && k < from + this.base;\n      if (k >= source.start && !rawHead) {\n        for (let lev = this.levels.length - 1; lev >= 0; lev--) {\n          const bp = this.bucketPairs(lev);\n          if (k % bp || k + bp > to) continue;\n          const b = this.bucketAt(lev, k);\n          if (b && k >= source.start && b.count === bp) { part = b; break; }\n        }\n      }\n      if (part) { merge(part); k += part.bucketPairs; }\n      else {\n        const u = source.u(k), i = source.i(k), d = source.dio(k);\n        const prev = k > source.start ? source.dio(k - 1) : null;\n        merge({ count: 1, minU: u, maxU: u, minI: i, maxI: i, meanU: u, meanI: i,\n          dioOr: d, dioAnd: d, dioChanges: prev !== null && prev !== d ? 1 : 0,\n          dioChangedMask: prev !== null ? prev ^ d : 0 });\n        k++;\n      }\n    }\n    return { pairs: n, minU: n ? minU : null, maxU: n ? maxU : null, minI: n ? minI : null,\n      maxI: n ? maxI : null, avgU: n ? sumU / n : null, avgI: n ? sumI / n : null,\n      dioOr, dioAnd: n ? dioAnd : 0, dioChanges, dioChangedMask: changedMask };\n  }\n  totalsFor(source, from = source.start, to = source.length) { return this.query(source, from, to); }\n}\n\nfunction ringSource(store, absoluteStart = () => store.startAbs) {\n  return {\n    ringStore: store,\n    get start() { return absoluteStart(); },\n    get length() { return store.endAbs; },\n    get retainedLength() { return store.length; },\n    u(abs) { return store.u(abs - this.start); },\n    i(abs) { return store.i(abs - this.start); },\n    dio(abs) { return store.dio(abs - this.start); },\n  };\n}\n\nObject.assign(exports, {\"RingPairStore\":RingPairStore,\"RingLodPyramid\":RingLodPyramid,\"ringSource\":ringSource});\n}};\nconst cache = {};\nfunction require(id) { if (!id.endsWith('.js')) id += '.js'; if (!cache[id]) { const factory = factories[id]; if (!factory) throw new Error('Unknown module: ' + id); const exports = {}; cache[id] = exports; factory(exports, require); } return cache[id]; }\nreturn require(\"worker.js\");\n})()";
+const workerUrl = URL.createObjectURL(new Blob([workerSource], {type:'text/javascript'}));
+(() => {
+const factories = {"app.js": function(exports, require) {
+const { CMD } = require("parser.js");
+const { defaultCalibration } = require("recordfile.js");
+/**
+ * Страница-рекордер с просмотром (Этапы 3–4): Web Serial → Worker (парсер, хранилище, LOD, рендер).
+ *
+ * Никакого backend: статическая страница, данные не покидают браузер (CSP `connect-src 'none'`).
+ *
+ * Роли:
+ *   главный поток — порт (Web Serial доступен только в окне), команды протокола, интерфейс,
+ *                   ввод (zoom/pan/курсор) и вывод готового ImageBitmap;
+ *   воркер        — парсер, PairStore, LOD-пирамида, метрики и отрисовка в OffscreenCanvas.
+ * Так стоимость кадра зависит от числа пикселей, а не от длины записи, и запись не зависит
+ * от просмотра.
+ */
+
+
+
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  port: null,
+  reader: null,
+  writer: null,
+  reading: false,
+  recording: false,
+  streaming: false,
+  fileHandle: null,
+  stats: null,
+  cfg: { timeUs: 84, clkKhz: 1300, pktcnt: 20, shuntOhm: 1, groupBytes: 7 },
+  device: {},
+  statusTimer: null,
+  viewState: { width: 800, height: 420, dpr: window.devicePixelRatio || 1, overlay: false, showDio: true,
+               showPoints: true, showRange: true, showGrid: true },
+  dragging: null,
+  followLatest: true,
+  lastFrame: null,
+  frameTimes: [],
+  source: 'live',
+  sourceStats: null,
+  starting: false,
+  stopping: false,
+  stopAcknowledged: true,
+  silentStop: false,
+  hardwareStopUnconfirmed: false,
+  workerWaiters: new Map(),
+};
+
+const SPEEDS = [
+  { index: 0, us: 50, label: '50 мкс (20 000 преобр/с → 10 000 пар/с)' },
+  { index: 1, us: 84, label: '84 мкс (11 905 → 5 952 пары/с)' },
+  { index: 2, us: 150, label: '150 мкс' },
+  { index: 3, us: 280, label: '280 мкс' },
+  { index: 4, us: 540, label: '540 мкс' },
+  { index: 5, us: 1052, label: '1052 мкс' },
+  { index: 6, us: 2074, label: '2074 мкс' },
+  { index: 7, us: 4120, label: '4120 мкс' },
+];
+
+function log(text, cls = '') {
+  const el = $('log');
+  const line = document.createElement('div');
+  if (cls) line.className = cls;
+  line.textContent = new Date().toLocaleTimeString() + '  ' + text;
+  el.appendChild(line);
+  while (el.childElementCount > 300) el.removeChild(el.firstChild);
+  el.scrollTop = el.scrollHeight;
+}
+const logErr = (t) => log(t, 'err');
+
+const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v) ? '—' : v.toFixed(d));
+
+// ---------------------------------------------------------------- воркер
+const worker = new Worker(workerUrl);
+function rejectWorkerWaiters(error) {
+  for (const [type, waiter] of state.workerWaiters) {
+    clearTimeout(waiter.timer);
+    waiter.reject(error);
+    state.workerWaiters.delete(type);
+  }
+}
+worker.onerror = (e) => {
+  const error = new Error(`воркер не загрузился: ${e.message || e.type || 'ошибка'} (${e.filename || '?'}:${e.lineno || '?'})`);
+  logErr(error.message);
+  rejectWorkerWaiters(error);
+};
+worker.onmessageerror = (e) => {
+  const error = new Error('сообщение воркера не разобрано: ' + e);
+  logErr(error.message);
+  rejectWorkerWaiters(error);
+};
+// Стартовая инициализация воркера: нужна и для просмотра открытого файла/демо-данных
+// (при старте записи конфигурация пересоздаётся заново — см. startRecording).
+worker.postMessage({ type: 'init', cfg: state.cfg, calib: defaultCalibration(state.cfg.shuntOhm) });
+const canvas = $('chart');
+const ctx2d = canvas.getContext('2d');
+
+worker.onmessage = (ev) => {
+  const m = ev.data;
+  const waiter = state.workerWaiters.get(m.type);
+  if (waiter) {
+    state.workerWaiters.delete(m.type);
+    clearTimeout(waiter.timer);
+    waiter.resolve(m);
+  }
+  if (m.type === 'error') rejectWorkerWaiters(new Error(m.message || 'worker error'));
+  switch (m.type) {
+    case 'ready':
+      log('воркер готов (потоковая запись: ' + (m.caps.fileSystem ? 'да' : 'нет')
+        + ', OffscreenCanvas: ' + (m.caps.offscreen ? 'да' : 'нет') + ')');
+      // ?demo=1 — показать синтетическую запись (только после готовности воркера)
+      if (new URLSearchParams(location.search).has('demo') && !state.demoRequested) {
+        state.demoRequested = true;
+        worker.postMessage({ type: 'demo', seconds: 5 });
+        log('демо-данные: 5 с при 10 000 пар/с');
+      }
+      break;
+    case 'stats':
+      state.stats = m.stats;
+      renderStats();
+      break;
+    case 'frame':
+      drawFrame(m);
+      break;
+    case 'frame-empty':
+      ctx2d.clearRect(0, 0, canvas.width, canvas.height);
+      break;
+    case 'metrics':
+      renderMetrics(m);
+      break;
+    case 'sample':
+      renderSample(m.sample);
+      break;
+    case 'frame-cmd':
+      onDeviceFrame(m.cmd, m.payload);
+      break;
+    case 'evicted-view':
+      log(`фрагмент графика ${m.fully ? 'вытеснен' : 'частично вытеснен'} кольцом; показ ограничен от ${m.seconds.toFixed(2)} с`);
+      break;
+    case 'progress':
+      $('progress').textContent = `построение LOD: ${Math.round((m.done / m.total) * 100)} %`;
+      break;
+    case 'file-opened':
+      $('progress').textContent = '';
+      log(`запись открыта: ${m.length.toLocaleString('ru-RU')} пар`
+        + (m.truncatedTail ? ` (файл обрезан, хвост ${m.truncatedTail})` : ''));
+      $('stPairs').textContent = m.length.toLocaleString('ru-RU');
+      $('butSave').disabled = m.length === 0;
+      state.sourceStats = { received: m.header?.retention?.received_total ?? m.length,
+        evicted: m.header?.retention?.evicted_pairs ?? 0 };
+      state.source = 'file';
+      $('stSource').textContent = 'открытый файл';
+      break;
+    case 'started':
+      state.recording = true;
+      state.source = 'live';
+      $('butStart').disabled = true;
+      $('butStop').disabled = false;
+      $('stSource').textContent = 'живая запись';
+      log('измерение начато');
+      break;
+    case 'finished':
+      state.stats = m.stats;
+      state.recording = false;
+      state.stopping = false;
+      $('butStart').disabled = !state.port || state.hardwareStopUnconfirmed;
+      $('butStop').disabled = true;
+      $('butSave').disabled = m.stats.pairs === 0;
+      setConfigDisabled(false);
+      if (state.stopAcknowledged) {
+        if (!state.silentStop) log('измерение остановлено и зафиксировано: ' + m.stats.pairs + ' пар');
+      }
+      else {
+        state.hardwareStopUnconfirmed = true;
+        logErr('буфер зафиксирован (' + m.stats.pairs + ' пар), но прибор НЕ подтвердил остановку. Не запускайте новое измерение; отключите и переподключите прибор, затем остановите его.');
+        $('butStart').disabled = true;
+      }
+      renderStats();
+      break;
+    case 'blob': {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(m.blob);
+      a.download = suggestName(m.pairs);
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      log('файл сохранён: ' + a.download + ' (' + m.pairs + ' пар)');
+      break;
+    }
+    case 'reset-ok':
+      state.source = 'live';
+      state.sourceStats = null;
+      $('stSource').textContent = 'живая запись';
+      $('stPairs').textContent = '0';
+      $('butSave').disabled = true;
+      break;
+    case 'log':
+      log(m.text);
+      break;
+    case 'error':
+      logErr('воркер: ' + m.message);
+      break;
+    default:
+      break;
+  }
+};
+
+function suggestName(pairs) {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  const base = `pp-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-`
+    + `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  return pairs ? `${base}-${pairs}p.pprec` : `${base}.pprec`;
+}
+
+/** Вывод готового кадра из воркера. */
+function drawFrame(m) {
+  ctx2d.setTransform(1, 0, 0, 1, 0, 0);
+  ctx2d.clearRect(0, 0, canvas.width, canvas.height);
+  ctx2d.drawImage(m.bitmap, 0, 0, canvas.width, canvas.height);
+  m.bitmap.close?.();
+  state.lastFrame = m.stats;
+  const view = m.stats.pairsPerColumn;
+  $('stView').textContent = m.stats.dots
+    ? `точки отсчётов (1 пара = ${(1 / view).toFixed(1)} px)`
+    : (m.stats.exact ? `точный (1 пара/колонка)` : `прорежено: ${view.toFixed(1)} пар/колонка`);
+  const now = performance.now();
+  state.frameTimes.push(now);
+  while (state.frameTimes.length && now - state.frameTimes[0] > 1000) state.frameTimes.shift();
+  $('stFrame').textContent = `${m.stats.totalMs.toFixed(2)} мс (${state.frameTimes.length} кадр/с)`;
+  $('stWindow').textContent = formatWindow(m.viewport);
+}
+
+function formatWindow(vp) {
+  if (!vp) return '—';
+  return `${vp.startTime.toFixed(3)}…${vp.endTime.toFixed(3)} с `
+    + `(${(vp.span / 1000).toFixed(1)} тыс. пар)`;
+}
+
+// ---------------------------------------------------------------- протокол
+function buildCfgPacket(cfg) {
+  const idx = SPEEDS.findIndex((s) => s.us === cfg.timeUs);
+  const ct = idx < 0 ? 1 : idx;
+  const adc = (0xB << 12) | (ct << 3) | (ct << 6) | (ct << 9);
+  const init = [
+    [0x80, 0x00, 0xC000], [0x80, 0x0B, 0x4000], [0x80, 0x00, 0x0000], [0x80, 0x01, adc],
+  ];
+  const rd = [[0x80, 0x05], [0x80, 0x04], [0, 0], [0, 0]];
+  const slp = [[0x80, 0x01, 0x0000], [0, 0, 0]];
+  const p = new Uint8Array(40);
+  p[0] = 38; p[1] = CMD.CFG;
+  p[2] = cfg.pktcnt; p[3] = 0;
+  p[4] = cfg.timeUs & 0xFF; p[5] = cfg.timeUs >> 8;
+  p[6] = cfg.clkKhz & 0xFF; p[7] = cfg.clkKhz >> 8;
+  let off = 8;
+  for (const [a, r, d] of init) { p[off++] = a; p[off++] = r; p[off++] = d & 0xFF; p[off++] = d >> 8; }
+  for (const [a, r] of rd) { p[off++] = a; p[off++] = r; }
+  for (const [a, r, d] of slp) { p[off++] = a; p[off++] = r; p[off++] = d & 0xFF; p[off++] = d >> 8; }
+  return p;
+}
+
+const pending = new Map();
+
+function onDeviceFrame(cmd, payload) {
+  const p = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+  if (cmd === CMD.VER && p.length >= 4) {
+    state.device.dev_id = p[0] | (p[1] << 8);
+    state.device.ver = p[2] | (p[3] << 8);
+    $('devInfo').textContent = `DevID 0x${state.device.dev_id.toString(16)} Ver 0x${state.device.ver.toString(16)}`;
+  }
+  const w = pending.get(cmd & 0x7F);
+  if (w) {
+    clearTimeout(w.timer);
+    pending.delete(cmd & 0x7F);
+    w.resolve({ cmd, payload: p });
+  }
+}
+
+const writeRaw = (bytes) => state.writer.write(bytes);
+
+function sendCmd(bytes, expect, timeoutMs = 1500, retries = 2) {
+  return new Promise((resolve) => {
+    const key = expect & 0x7F;
+    let attempt = 0;
+    const tryOnce = () => {
+      attempt++;
+      const timer = setTimeout(() => {
+        pending.delete(key);
+        if (attempt <= retries) {
+          logErr(`нет ответа на команду 0x${key.toString(16)} — повтор ${attempt}`);
+          tryOnce();
+        } else resolve(null);
+      }, timeoutMs);
+      pending.set(key, { resolve, timer });
+      writeRaw(bytes).catch((e) => logErr('запись в порт: ' + e));
+    };
+    tryOnce();
+  });
+}
+
+// ---------------------------------------------------------------- порт
+async function connect() {
+  if (!('serial' in navigator)) {
+    logErr('Web Serial недоступен: используйте актуальный Chrome или Edge; локальное открытие поддерживается в Windows.');
+    return;
+  }
+  try {
+    state.port = await navigator.serial.requestPort();
+    await state.port.open({ baudRate: 115200 });
+    state.writer = state.port.writable.getWriter();
+    state.reader = state.port.readable.getReader();
+    $('butConnect').value = 'Отключить';
+    $('butStart').disabled = !!state.hardwareStopUnconfirmed;
+    log('порт открыт (DTR включён → прибор подаёт питание на INA228)');
+    state.reading = true;
+    readLoop();
+    await sendCmd(new Uint8Array([0, CMD.VER]), CMD.VER);
+    await sendCmd(new Uint8Array([2, CMD.GRG, 0x80, 0xFE]), CMD.GRG);
+    await sendCmd(new Uint8Array([2, CMD.GRG, 0x80, 0xFF]), CMD.GRG);
+    // версия протокола (есть только в прошивке с правками Этапа 2): без повторов,
+    // чтобы старую прошивку не засыпать сообщениями о таймауте
+    const pver = await sendCmd(new Uint8Array([0, CMD.PVER]), CMD.PVER, 800, 0);
+    if (pver) {
+      const [ver, flags, maxPkt] = pver.payload;
+      state.proto = ver;
+      log(`протокол: версия ${ver}, признаки 0x${flags.toString(16)}, безопасный pktcnt ≤ ${maxPkt}`);
+    } else {
+      state.proto = 1;
+      log('прошивка без CMD_DEV_PVER (версия протокола 1): счётчики потерь кольца недоступны');
+    }
+    if (state.hardwareStopUnconfirmed) {
+      const stopped = await sendCmd(new Uint8Array([1, CMD.CFG, 0]), CMD.CFG, 1500, 1);
+      if (stopped && !(stopped.cmd & CMD.ERR_FLAG)) {
+        state.hardwareStopUnconfirmed = false;
+        $('butStart').disabled = false;
+        log('прибор подтвердил остановку после переподключения; можно начинать измерение');
+      } else logErr('прибор всё ещё не подтвердил остановку; запуск измерения заблокирован');
+    }
+  } catch (e) {
+    logErr('не удалось открыть порт: ' + e);
+  }
+}
+
+async function disconnect() {
+  if (state.starting || state.stopping) { logErr('дождитесь завершения операции измерения'); return; }
+  try {
+    await stopRecording(true);
+    state.reading = false;
+    if (state.reader) { await state.reader.cancel(); state.reader.releaseLock(); state.reader = null; }
+    if (state.writer) { state.writer.releaseLock(); state.writer = null; }
+    await state.port.close();
+    state.port = null;
+    $('butConnect').value = 'Подключить';
+    $('butStart').disabled = true;
+    log('порт закрыт');
+  } catch (e) {
+    logErr('ошибка закрытия: ' + e);
+  }
+}
+
+async function readLoop() {
+  const reader = state.reader;
+  try {
+    while (state.reading) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || !value.length) continue;
+      const buf = (value.byteOffset === 0 && value.byteLength === value.buffer.byteLength)
+        ? value.buffer : value.slice().buffer;
+      worker.postMessage({ type: 'bytes', buffer: buf }, [buf]);
+    }
+  } catch (e) {
+    if (state.reading) logErr('чтение порта прервано: ' + e);
+  }
+}
+
+// ---------------------------------------------------------------- захват в RAM
+function setConfigDisabled(disabled) {
+  for (const id of ['speed', 'retention', 'clk', 'pktcnt', 'shunt']) $(id).disabled = disabled;
+}
+
+function waitForWorker(type, timeoutMs = 5000) {
+  if (state.workerWaiters.has(type)) return Promise.reject(new Error(`уже ожидается ответ Worker: ${type}`));
+  return new Promise((resolve, reject) => {
+    const waiter = { resolve, reject, timer: null };
+    waiter.timer = setTimeout(() => {
+      if (state.workerWaiters.get(type) !== waiter) return;
+      state.workerWaiters.delete(type);
+      reject(new Error(`таймаут ожидания Worker: ${type}`));
+    }, timeoutMs);
+    state.workerWaiters.set(type, waiter);
+  });
+}
+
+function hasBuffer() {
+  return Number(($('stPairs').textContent || '').replace(/\D/g, '')) > 0;
+}
+
+async function startRecording() {
+  if (!state.port || state.starting || state.recording || state.stopping) return;
+  if (state.hardwareStopUnconfirmed) { logErr('запуск заблокирован: сначала переподключите прибор и подтвердите остановку'); return; }
+  if (hasBuffer() && !window.confirm('Начать новое измерение? Текущий буфер RAM будет заменён и потерян. Сохраните его или подтвердите замену.')) return;
+  const pktcnt = Number($('pktcnt').value);
+  if (pktcnt % 2 !== 0 || pktcnt < 2 || pktcnt > 34) {
+    logErr('pktcnt должен быть чётным и не больше 34 (иначе прошивка выходит за буфер — Этап 2)');
+    return;
+  }
+  state.starting = true;
+  $('butStart').disabled = true;
+  setConfigDisabled(true);
+  $('butStop').disabled = true;
+  state.cfg = {
+    timeUs: Number($('speed').value), clkKhz: Number($('clk').value), pktcnt,
+    shuntOhm: Number($('shunt').value), groupBytes: 7,
+  };
+  const ringCapacity = Math.max(1, Math.ceil((1e6 / (2 * state.cfg.timeUs)) * Number($('retention').value)));
+  try {
+    state.followLatest = $('follow').checked;
+    const ready = waitForWorker('ready');
+    state.stats = null;
+    worker.postMessage({ type: 'init', cfg: state.cfg, calib: defaultCalibration(state.cfg.shuntOhm),
+      followLatest: state.followLatest, ringCapacity });
+    await ready;
+    worker.postMessage({ type: 'start', device: state.device });
+    state.recording = true;
+    state.source = 'live';
+    state.sourceStats = null;
+    $('stSource').textContent = 'живое измерение';
+    $('stPairs').textContent = '0';
+    $('butStop').disabled = false;
+    $('butSave').disabled = true;
+    const frd = await sendCmd(new Uint8Array([1, CMD.FRD, 2]), CMD.FRD);
+    if (!frd) throw new Error('прибор не подтвердил формат потока');
+    const resp = await sendCmd(buildCfgPacket(state.cfg), CMD.CFG);
+    if (!resp) throw new Error('прибор не подтвердил конфигурацию');
+    if (resp.cmd & CMD.ERR_FLAG) throw new Error('прибор отверг конфигурацию (для 50 мкс нужен clk ≥ 1400 кГц)');
+    $('butStop').disabled = false;
+    const p = resp.payload;
+    log(`конфигурация принята: pktcnt=${p[0]} time=${p[2] | (p[3] << 8)} мкс clk=${p[4] | (p[5] << 8)} кГц`);
+    log(`измерение в RAM: ${(1e6 / (2 * state.cfg.timeUs)).toFixed(1)} пар/с, шунт ${state.cfg.shuntOhm} Ом`);
+    state.statusTimer = setInterval(() => {
+      if (state.recording) sendCmd(new Uint8Array([0, CMD.STA]), CMD.STA, 1000, 1);
+    }, 2000);
+    worker.postMessage({ type: 'viewport', followLatest: state.followLatest, fit: true, render: true });
+  } catch (e) {
+    logErr('не удалось начать измерение: ' + e.message);
+    state.starting = false;
+    if (state.recording) await stopRecording(true);
+  } finally {
+    state.starting = false;
+    if (!state.recording && !state.stopping) {
+      $('butStart').disabled = !state.port || state.hardwareStopUnconfirmed;
+      setConfigDisabled(false);
+    }
+  }
+}
+
+async function stopRecording(silent = false) {
+  if (!state.recording || state.stopping || state.starting) return;
+  state.stopAcknowledged = true;
+  state.silentStop = silent;
+  state.stopping = true;
+  $('butStop').disabled = true;
+  $('butStart').disabled = true;
+  clearInterval(state.statusTimer);
+  state.statusTimer = null;
+  try {
+    // Stop the instrument first; keep parsing all replies/status frames while draining the tail.
+    const stopReply = await sendCmd(new Uint8Array([1, CMD.CFG, 0]), CMD.CFG, 1500, 2);
+    state.stopAcknowledged = !!stopReply && !(stopReply.cmd & CMD.ERR_FLAG);
+    await new Promise((r) => setTimeout(r, 250));
+    const finished = waitForWorker('finished');
+    worker.postMessage({ type: 'finish', device: state.device });
+    await finished;
+    state.recording = false;
+    $('butSave').disabled = !hasBuffer();
+  } catch (e) {
+    logErr('ошибка остановки измерения: ' + e.message);
+    state.stopping = false;
+    $('butStop').disabled = false;
+    return;
+  } finally {
+    if (!state.recording) {
+      state.stopping = false;
+      $('butStart').disabled = !state.port || state.hardwareStopUnconfirmed;
+      $('butStop').disabled = true;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- панели
+function renderStats() {
+  const s = state.stats;
+  if (!s) return;
+  if (state.source !== 'file') $('stPairs').textContent = s.pairs.toLocaleString('ru-RU');
+  const visiblePairs = state.source === 'file' ? Number($('stPairs').textContent.replace(/\D/g, '')) : s.pairs;
+  $('butSave').disabled = visiblePairs === 0;
+  $('stRate').textContent = Math.round(s.pairsPerSecond).toLocaleString('ru-RU');
+  $('stTime').textContent = s.elapsedSeconds.toFixed(1) + ' с';
+  $('stMem').textContent = `${(s.bytesStored / 1048576).toFixed(2)} МиБ (+LOD ${(s.pyramidBytes / 1024).toFixed(0)} КиБ)`;
+  const received = state.source === 'file' ? state.sourceStats?.received ?? s.pairs : (s.receivedTotal ?? s.pairs);
+  const evicted = state.source === 'file' ? state.sourceStats?.evicted ?? 0 : (s.evicted || 0);
+  $('stReceived').textContent = `${received.toLocaleString('ru-RU')} / ${evicted.toLocaleString('ru-RU')}`;
+  $('stEvictedHint').textContent = evicted.toLocaleString('ru-RU');
+  $('stBad').textContent = `${s.misaligned} / ${s.deviceErrors}`;
+  const est = s.estimate;
+  const counters = s.countersEnd || {};
+  const extra = (counters.readsLostRing != null)
+    ? `; кольцо: ${counters.readsLostRing}, I2C: ${counters.i2cErrors}`
+    : '';
+  $('stLoss').textContent = est
+    ? `${est.missingPairsUpperBound} (блоков: ${est.blocksWritten}, потеряно ${est.blocksDropped}${extra})`
+    : 'нет данных счётчиков';
+  if (s.lastDio !== null && s.lastDio !== undefined) {
+    $('stDio').textContent = '0x' + s.lastDio.toString(16).padStart(2, '0').toUpperCase()
+      + '  ' + s.lastDio.toString(2).padStart(8, '0');
+  }
+}
+
+function renderMetrics(m) {
+  const w = m.win;
+  const kb = 0.01220703125, ki = 0.00001953125;   // для отображения в мВ/мА; точные — из калибровки файла
+  $('mwPairs').textContent = w.pairs.toLocaleString('ru-RU');
+  $('mwU').textContent = w.minU === null ? '—'
+    : `${fmt(w.minU * kb, 1)} … ${fmt(w.maxU * kb, 1)} мВ`;
+  $('mwI').textContent = w.minI === null ? '—'
+    : `${fmt(w.minI * ki, 4)} … ${fmt(w.maxI * ki, 4)} мА`;
+  $('mwAvg').textContent = w.avgU === null ? '—'
+    : `${fmt(w.avgU * kb, 1)} мВ / ${fmt(w.avgI * ki, 4)} мА`;
+  $('mwDio').textContent = `маска активности 0x${(w.dioOr || 0).toString(16).padStart(2, '0').toUpperCase()}, `
+    + `смен ${w.dioChanges}`;
+  const a = m.all;
+  $('maU').textContent = a.minU === null ? '—' : `${fmt(a.minU_mV, 1)} … ${fmt(a.maxU_mV, 1)} мВ`;
+  $('maI').textContent = a.minI === null ? '—' : `${fmt(a.minI_mA, 4)} … ${fmt(a.maxI_mA, 4)} мА`;
+  $('maDio').textContent = `0x${(a.dioOr || 0).toString(16).padStart(2, '0').toUpperCase()}, смен ${a.dioChanges}`;
+}
+
+function renderSample(s) {
+  if (!s) return;
+  $('curInfo').textContent = `пара ${s.pair.toLocaleString('ru-RU')} · ${s.timeSeconds.toFixed(4)} с · `
+    + `U ${fmt(s.u_mV, 2)} мВ · I ${fmt(s.i_mA, 4)} мА · DIO 0x${s.dio.toString(16).padStart(2, '0').toUpperCase()}`;
+}
+
+// ---------------------------------------------------------------- ввод
+function canvasSize() {
+  const rect = canvas.getBoundingClientRect();
+  return { width: Math.max(200, Math.round(rect.width)), height: Math.max(160, Math.round(rect.height)) };
+}
+
+function pushViewState(extra = {}) {
+  const { width, height } = canvasSize();
+  state.viewState = { ...state.viewState, width, height, dpr: window.devicePixelRatio || 1, ...extra };
+  worker.postMessage({ type: 'viewport', viewState: state.viewState, ...extra, render: true });
+}
+
+function initChart() {
+  const { width, height } = canvasSize();
+  canvas.width = Math.round(width * (window.devicePixelRatio || 1));
+  canvas.height = Math.round(height * (window.devicePixelRatio || 1));
+  pushViewState();
+  worker.postMessage({ type: 'metrics' });
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const factor = e.deltaY < 0 ? 1.3 : 1 / 1.3;
+    if (state.followLatest && factor < 1) {
+      state.followLatest = false;
+      $('follow').checked = false;
+    }
+    worker.postMessage({ type: 'viewport', zoomAt: { x, factor, width: rect.width }, autoFit: false,
+      followLatest: state.followLatest });
+    worker.postMessage({ type: 'metrics' });
+  }, { passive: false });
+
+  canvas.addEventListener('pointerdown', (e) => {
+    state.dragging = { x: e.clientX, moved: 0 };
+    canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    if (state.dragging) {
+      const dx = e.clientX - state.dragging.x;
+      state.dragging.x = e.clientX;
+      state.dragging.moved += Math.abs(dx);
+      if (state.dragging.moved > 3) {
+        if (state.followLatest) { state.followLatest = false; $('follow').checked = false; }
+        worker.postMessage({ type: 'viewport', panByPixels: { dx, width: rect.width }, autoFit: false,
+          followLatest: state.followLatest });
+      }
+    }
+    worker.postMessage({ type: 'sample', x: e.clientX - rect.left, width: rect.width });
+  });
+  canvas.addEventListener('pointerup', (e) => {
+    const moved = state.dragging ? state.dragging.moved : 0;
+    state.dragging = null;
+    if (moved <= 3) worker.postMessage({ type: 'metrics' });
+  });
+  canvas.addEventListener('dblclick', () => {
+    worker.postMessage({ type: 'viewport', fit: true });
+    worker.postMessage({ type: 'metrics' });
+  });
+  canvas.addEventListener('pointerleave', () => { $('curInfo').textContent = 'курсор вне графика'; });
+
+  window.addEventListener('resize', () => pushViewState());
+}
+
+// ---------------------------------------------------------------- файл
+async function openFile(file) {
+  try {
+    $('progress').textContent = 'чтение файла…';
+    const buf = await file.arrayBuffer();
+    worker.postMessage({ type: 'open-file', buffer: buf }, [buf]);
+    worker.postMessage({ type: 'metrics' });
+  } catch (e) {
+    $('progress').textContent = '';
+    logErr('не удалось открыть запись: ' + e.message);
+  }
+}
+
+// ---------------------------------------------------------------- UI
+function init() {
+  const speed = $('speed');
+  for (const s of SPEEDS) {
+    const o = document.createElement('option');
+    o.value = String(s.us);
+    o.textContent = s.label;
+    speed.appendChild(o);
+  }
+  speed.value = '84';
+  $('retention').value = '300';
+
+  $('butConnect').addEventListener('click', () => (state.port ? disconnect() : connect()));
+  $('butStart').addEventListener('click', startRecording);
+  $('butStop').addEventListener('click', () => stopRecording(false));
+  $('butSave').addEventListener('click', () => worker.postMessage({ type: 'save-blob', device: state.device }));
+  $('butDemo').addEventListener('click', () => {
+    if (state.recording || state.starting || state.stopping) { logErr('сначала остановите измерение'); return; }
+    if (hasBuffer() && !window.confirm('Заменить текущий буфер демо-данными? Незасохранённые данные будут потеряны.')) return;
+    state.source = 'file';
+    worker.postMessage({ type: 'demo', seconds: 5 });
+    log('демо-данные: 5 с при 10 000 пар/с');
+  });
+  $('butClear').addEventListener('click', () => {
+    if (state.recording || state.starting || state.stopping) { logErr('сначала остановите измерение'); return; }
+    if (hasBuffer() && !window.confirm('Очистить текущий буфер RAM? Незасохранённые данные будут потеряны.')) return;
+    worker.postMessage({ type: 'reset' });
+    state.stats = null;
+    state.source = 'live';
+    $('stPairs').textContent = '0';
+    $('butSave').disabled = true;
+    renderStats();
+    log('буфер RAM очищен');
+  });
+  $('fileOpen').addEventListener('change', (e) => {
+    if (state.recording || state.starting || state.stopping) { logErr('сначала остановите измерение'); e.target.value = ''; return; }
+    if (e.target.files && e.target.files[0]) {
+      if (hasBuffer() && !window.confirm('Открыть файл вместо текущего буфера? Несохранённые данные будут потеряны.')) { e.target.value = ''; return; }
+      state.source = 'file';
+      openFile(e.target.files[0]);
+    }
+  });
+  $('butFit').addEventListener('click', () => {
+    worker.postMessage({ type: 'viewport', fit: true, followLatest: false });
+    worker.postMessage({ type: 'metrics' });
+  });
+  $('butZoomIn').addEventListener('click', () => {
+    const { width } = canvasSize();
+    worker.postMessage({ type: 'viewport', zoomAt: { x: width / 2, factor: 2, width }, autoFit: false,
+      followLatest: $('follow').checked });
+    worker.postMessage({ type: 'metrics' });
+  });
+  $('butZoomOut').addEventListener('click', () => {
+    const { width } = canvasSize();
+    worker.postMessage({ type: 'viewport', zoomAt: { x: width / 2, factor: 0.5, width }, autoFit: false,
+      followLatest: $('follow').checked });
+    worker.postMessage({ type: 'metrics' });
+  });
+  $('follow').addEventListener('change', () => {
+    state.followLatest = $('follow').checked;
+    worker.postMessage({ type: 'viewport', followLatest: state.followLatest });
+  });
+  $('overlay').addEventListener('change', () => pushViewState({ overlay: $('overlay').checked }));
+  $('showDio').addEventListener('change', () => pushViewState({ showDio: $('showDio').checked }));
+  $('points').addEventListener('change', () => pushViewState({ showPoints: $('points').checked }));
+  $('range').addEventListener('change', () => pushViewState({ showRange: $('range').checked }));
+  $('grid').addEventListener('change', () => pushViewState({ showGrid: $('grid').checked }));
+  $('withAvg').addEventListener('change', () => worker.postMessage({ type: 'metrics', withAvg: $('withAvg').checked }));
+
+  const cal = defaultCalibration(1);
+  $('calInfo').textContent = `U[мВ] = код × ${cal.k_bus_mv_per_code}; `
+    + `I[мА] = код × ${cal.k_shunt_ma_per_code} (шунт 1 Ом)`;
+
+  initChart();
+  setInterval(() => worker.postMessage({ type: 'poll' }), 250);
+  log('готово. Подключите прибор и нажмите «Начать запись», либо откройте сохранённый файл.');
+}
+
+init();
+
+Object.assign(exports, {});
+},
+"parser.js": function(exports, require) {
+
+/**
+ * Инкрементальный парсер протокола PowerProfiler `[size][cmd][payload]`.
+ *
+ * Этап 3 (PLAN.md): устойчив к произвольной нарезке USB-чанков — границы могут попадать
+ * внутрь заголовка, внутрь поля и вообще между байтами. Данные 24-битного режима INA228
+ * приходят группами по 7 байт: U24 (LE, без знака), I24 (LE, знаковое дополнение до 32),
+ * DIO (маска 8 линий). Группировка проверяется по размеру payload — за границу кадра
+ * парсер НЕ выходит (это отличие от pp.js, который при нечётном pktcnt читает мусор
+ * из следующего кадра).
+ *
+ * Модуль не зависит от DOM и работает и в браузере, и в Node (ESM).
+ */
+
+const CMD = {
+  VER: 0x00,      // версия устройства
+  PVER: 0x14,     // версия протокола и возможности (Этап 2)
+  CFG: 0x01,      // конфигурация I2C и старт измерения (ответ = cfg_i2c)
+  SCF: 0x02,      // сохранение конфигурации
+  STA: 0x03,      // счётчики (блоки записано/потеряно, ...)
+  GRG: 0x10,      // чтение регистра I2C
+  SRG: 0x11,      // запись регистра I2C
+  FRD: 0x18,      // формат чтения (16/24 бита, режимы)
+  ECAD: 0x38,     // конфигурация INA228 и старт/стоп измерения
+  EADC: 0x3A,     // поток данных 24 бита (U/I/DIO)
+  SEQ: 0x3B,      // резерв: поток с номерами блоков (проект Этапа 2, раздел 4)
+  I2C_PWR: 0x40,  // питание внешнего датчика
+  ERR_FLAG: 0x80, // бит ошибки в коде команды
+};
+
+const GROUP_BYTES_24BIT_DIO = 7;   // INA228, 24 бита, пары U/I + DIO
+const GROUP_BYTES_24BIT = 6;       // 24 бита без DIO (другие датчики)
+const GROUP_BYTES_16BIT = 4;       // 16 бит: U, I
+
+/** Знаковое расширение 24-битного значения до 32 бит (JS-битовые операции 32-битные). */
+function signed24(v) {
+  return (v << 8) >> 8;
+}
+
+class StreamParser {
+  /**
+   * @param {object} opts
+   * @param {number} [opts.groupBytes=7]  размер группы данных в кадре 0x3A
+   * @param {(u:number,i:number,dio:number,index:number)=>void} [opts.onPair]
+   * @param {(cmd:number,payload:Uint8Array,index:number)=>void} [opts.onFrame]
+   * @param {(counters:object,payload:Uint8Array)=>void} [opts.onStatus]
+   * @param {(size:number,cmd:number)=>void} [opts.onMisalign]
+   * @param {(cmd:number)=>void} [opts.onDeviceError]
+   * @param {(seq:number)=>void} [opts.onSeq]   номер блока из 0x3B (проект расширения)
+   */
+  constructor(opts = {}) {
+    this.groupBytes = opts.groupBytes || GROUP_BYTES_24BIT_DIO;
+    this.onPair = opts.onPair || null;
+    this.onFrame = opts.onFrame || null;
+    this.onStatus = opts.onStatus || null;
+    this.onMisalign = opts.onMisalign || null;
+    this.onDeviceError = opts.onDeviceError || null;
+    this.onSeq = opts.onSeq || null;
+
+    this.buf = new Uint8Array(opts.bufferBytes || 8192);
+    this.head = 0;      // начало необработанных данных
+    this.tail = 0;      // конец данных
+    this.pairs = 0;     // всего пар
+    this.frames = 0;    // всего кадров
+    this.badFrames = 0; // кадров с нарушением формата
+    this.deviceErrors = 0;
+  }
+
+  reset() {
+    this.head = this.tail = 0;
+    this.pairs = this.frames = this.badFrames = this.deviceErrors = 0;
+  }
+
+  /** Сколько байт ещё не разобрано (неполный кадр). */
+  get pending() {
+    return this.tail - this.head;
+  }
+
+  /**
+   * Добавить принятые байты. Возвращает число добавленных байт.
+   * @param {Uint8Array} bytes
+   */
+  push(bytes) {
+    const n = bytes.length;
+    if (n === 0) return 0;
+    this._ensure(n);
+    this.buf.set(bytes, this.tail);
+    this.tail += n;
+    this._parse();
+    return n;
+  }
+
+  _ensure(n) {
+    if (this.tail + n <= this.buf.length) return;
+    const pending = this.tail - this.head;
+    if (pending + n <= this.buf.length) {
+      // сдвигаем остаток в начало — обычный случай, без роста
+      this.buf.copyWithin(0, this.head, this.tail);
+      this.head = 0;
+      this.tail = pending;
+      return;
+    }
+    let size = this.buf.length;
+    while (size < pending + n) size *= 2;
+    const nb = new Uint8Array(size);
+    nb.set(this.buf.subarray(this.head, this.tail), 0);
+    this.buf = nb;
+    this.head = 0;
+    this.tail = pending;
+  }
+
+  _parse() {
+    const buf = this.buf;
+    const group = this.groupBytes;
+    while (this.tail - this.head >= 2) {
+      const size = buf[this.head];
+      const cmd = buf[this.head + 1];
+      const total = size + 2;
+      if (this.tail - this.head < total) break;         // кадр ещё не пришёл целиком
+      const payloadStart = this.head + 2;
+      this.frames++;
+
+      if (cmd & CMD.ERR_FLAG) {
+        this.deviceErrors++;
+        if (this.onDeviceError) this.onDeviceError(cmd & 0x7F);
+      } else if (cmd === CMD.EADC || cmd === CMD.SEQ) {
+        // 0x3B = [u16 seq][те же группы, что у 0x3A] — резерв под расширение протокола
+        const head = cmd === CMD.SEQ ? 2 : 0;
+        if (head) {
+          if (this.onSeq) this.onSeq(buf[payloadStart] | (buf[payloadStart + 1] << 8));
+        }
+        if ((size - head) % group !== 0 || size < head) {
+          // нарушение выравнивания: нельзя «добирать» байты из следующего кадра
+          this.badFrames++;
+          if (this.onMisalign) this.onMisalign(size, cmd);
+        } else {
+          let off = payloadStart + head;
+          const end = payloadStart + size;
+          const onPair = this.onPair;
+          if (onPair) {
+            while (off < end) {
+              const u = buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16);
+              const i = signed24(buf[off + 3] | (buf[off + 4] << 8) | (buf[off + 5] << 16));
+              const dio = buf[off + 6];
+              onPair(u, i, dio, this.pairs++);
+              off += 7;
+            }
+          } else {
+            this.pairs += (size - head) / group;
+          }
+        }
+      } else if (cmd === CMD.STA && this.onStatus) {
+        this.onStatus(decodeStatus(buf, payloadStart, size), buf.subarray(payloadStart, payloadStart + size));
+      } else if (this.onFrame) {
+        this.onFrame(cmd, buf.subarray(payloadStart, payloadStart + size), this.pairs);
+      }
+      this.head += total;
+    }
+    if (this.head === this.tail) {
+      this.head = this.tail = 0;   // буфер пуст — сбрасываем без копирования
+    }
+  }
+}
+
+/** Разбор ответа CMD_DEV_STA: u32 блоков записано, u32 блоков потеряно, [u32 кольцо, u32 ошибки I2C]. */
+function decodeStatus(buf, off, size) {
+  const dv = new DataView(buf.buffer, buf.byteOffset + off, size);
+  const out = { blocksWritten: null, blocksDropped: null, readsLostRing: null, i2cErrors: null };
+  if (size >= 4) out.blocksWritten = dv.getUint32(0, true);
+  if (size >= 8) out.blocksDropped = dv.getUint32(4, true);
+  if (size >= 12) out.readsLostRing = dv.getUint32(8, true);
+  if (size >= 16) out.i2cErrors = dv.getUint32(12, true);
+  return out;
+}
+
+Object.assign(exports, {"CMD":CMD,"GROUP_BYTES_24BIT_DIO":GROUP_BYTES_24BIT_DIO,"GROUP_BYTES_24BIT":GROUP_BYTES_24BIT,"GROUP_BYTES_16BIT":GROUP_BYTES_16BIT,"signed24":signed24,"StreamParser":StreamParser,"decodeStatus":decodeStatus});
+},
+"recordfile.js": function(exports, require) {
+const { PairStore, CHUNK_PAIRS_DEFAULT, BYTES_PER_PAIR } = require("store.js");
+/**
+ * Формат файла записи PowerProfiler (Этап 3, проектируется здесь).
+ *
+ * Раскладка:
+ *   смещение 0            : ASCII "PPREC1" (6 байт) — магия + версия формата
+ *   смещение 6            : u16 headerBytes (LE) — размер области заголовка
+ *   смещение 8            : UTF-8 JSON заголовка, добитый нулями до headerBytes
+ *   смещение 8+headerBytes: чанки данных подряд:
+ *                             u32 count (LE)
+ *                             count * u32  — U24 (младшие 24 бита) + DIO (старшие 8)
+ *                             count * i32  — I24 со знаком
+ *
+ * Заголовок (JSON) несёт всё, что нужно для воспроизведения шкал и контроля целостности:
+ *   format/version, created, app, device (DevID/Ver/INA228), cfg (time/clk/pktcnt/режим/пары в секунду),
+ *   calib (шунт, коэффициенты), counts (пары/блоки/потери/ошибки), events (UART и прочие события — Этап 5).
+ *
+ * Такой формат:
+ *   * пишется потоково (область заголовка резервируется и дописывается при остановке);
+ *   * читается без копирования — чанки становятся типизированными представлениями над буфером файла;
+ *   * расширяется добавлением полей в JSON (версия в магии и в header.version).
+ */
+
+
+const MAGIC = 'PPREC1';
+const FORMAT_VERSION = 1;
+const DEFAULT_HEADER_BYTES = 8192;
+const HEADER_PREFIX_BYTES = 8;          // магия (6) + u16 размера заголовка
+
+/** Коэффициенты отображения (по умолчанию — плата стенда: шунт 1 Ом, ±163.84 мВ). */
+function defaultCalibration(shuntOhm = 1.0) {
+  return {
+    shunt_ohm: shuntOhm,
+    vshunt_fsr_mv: 163.84,
+    k_bus_mv_per_code: 0.01220703125,              // U[мВ] = raw * k
+    k_shunt_ma_per_code: 0.00001953125 / shuntOhm, // I[мА] = raw * k (1 LSB 20 бит = 312.5 нВ)
+    note: 'pp.js использует шунт 10 Ом — для платы стенда шкала мА там в 10 раз меньше',
+  };
+}
+
+/** Сборка области заголовка фиксированного размера. */
+function buildHeader(meta, headerBytes = DEFAULT_HEADER_BYTES) {
+  const json = new TextEncoder().encode(JSON.stringify(meta));
+  const total = HEADER_PREFIX_BYTES + headerBytes;
+  if (json.length > headerBytes) {
+    throw new Error(`заголовок не влезает в ${headerBytes} байт (нужно ${json.length})`);
+  }
+  const out = new Uint8Array(total);
+  for (let i = 0; i < MAGIC.length; i++) out[i] = MAGIC.charCodeAt(i);
+  new DataView(out.buffer).setUint16(6, headerBytes, true);
+  out.set(json, HEADER_PREFIX_BYTES);
+  return out;
+}
+
+/** Части для сборки файла: заголовок + чанки (без копирования данных). */
+function serializeParts(store, meta, headerBytes = DEFAULT_HEADER_BYTES) {
+  const parts = [buildHeader(meta, headerBytes)];
+  for (const p of store.parts()) {
+    const cnt = new Uint8Array(4);
+    new DataView(cnt.buffer).setUint32(0, p.count, true);
+    parts.push(cnt);
+    parts.push(new Uint8Array(p.ud.buffer, p.ud.byteOffset, p.count * 4));
+    parts.push(new Uint8Array(p.iv.buffer, p.iv.byteOffset, p.count * 4));
+  }
+  return parts;
+}
+
+/** Blob со всей записью (для скачивания из браузера или проверки в Node). */
+function serializeToBlob(store, meta, headerBytes = DEFAULT_HEADER_BYTES) {
+  return new Blob(serializeParts(store, meta, headerBytes));
+}
+
+/** Прочитать заголовок из буфера (без разбора данных). */
+function readHeader(buffer) {
+  const u8 = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (u8.length < HEADER_PREFIX_BYTES) throw new Error('файл короче заголовка');
+  let magic = '';
+  for (let i = 0; i < MAGIC.length; i++) magic += String.fromCharCode(u8[i]);
+  if (magic !== MAGIC) throw new Error(`не файл записи PowerProfiler (магия ${JSON.stringify(magic)})`);
+  const headerBytes = new DataView(u8.buffer, u8.byteOffset, u8.length).getUint16(6, true);
+  const jsonStart = HEADER_PREFIX_BYTES;
+  const jsonEnd = jsonStart + headerBytes;
+  if (u8.length < jsonEnd) throw new Error('файл обрезан в области заголовка');
+  let end = jsonStart;
+  while (end < jsonEnd && u8[end] !== 0) end++;
+  const json = new TextDecoder().decode(u8.subarray(jsonStart, end));
+  return { header: JSON.parse(json), headerBytes, dataOffset: jsonEnd };
+}
+
+/**
+ * Открытая запись: заголовок + доступ к парам по индексу без копирования данных.
+ * Чанки берутся представлениями над буфером файла.
+ */
+class RecordFile {
+  constructor(buffer) {
+    const { header, headerBytes, dataOffset } = readHeader(buffer);
+    this.header = header;
+    this.headerBytes = headerBytes;
+    this.bytes = buffer.byteLength !== undefined ? buffer.byteLength : buffer.length;
+    const u8 = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.length);
+
+    /** @type {{count:number, ud:Uint32Array, iv:Int32Array, start:number}[]} */
+    this.chunks = [];
+    this.length = 0;
+    let off = dataOffset;
+    let truncatedTail = 0;
+    while (off + 4 <= u8.length) {
+      const count = dv.getUint32(off, true);
+      const need = 4 + count * BYTES_PER_PAIR;
+      if (off + need > u8.length) {
+        // Файл обрезан (запись прервана): в формате сначала весь массив ud, затем весь iv,
+        // поэтому читаем только те пары, у которых есть ОБА значения.
+        const avail = u8.length - (off + 4);
+        const udAvail = Math.min(count, Math.floor(avail / 4));
+        const ivAvail = Math.min(count, Math.max(0, Math.floor((avail - count * 4) / 4)));
+        truncatedTail = Math.max(0, Math.min(udAvail, ivAvail));
+        if (truncatedTail > 0) {
+          const base = u8.byteOffset + off + 4;
+          const ud = new Uint32Array(u8.buffer, base, truncatedTail);
+          const iv = new Int32Array(u8.buffer, base + count * 4, truncatedTail);
+          this.chunks.push({ count: truncatedTail, ud, iv, start: this.length, partial: true });
+          this.length += truncatedTail;
+        }
+        break;
+      }
+      const ud = new Uint32Array(u8.buffer, u8.byteOffset + off + 4, count);
+      const iv = new Int32Array(u8.buffer, u8.byteOffset + off + 4 + count * 4, count);
+      this.chunks.push({ count, ud, iv, start: this.length });
+      this.length += count;
+      off += need;
+    }
+    this.truncatedTail = truncatedTail;
+  }
+
+  u(index) {
+    const c = this._chunkOf(index);
+    return this.chunks[c].ud[index - this.chunks[c].start] & 0xFFFFFF;
+  }
+
+  i(index) {
+    const c = this._chunkOf(index);
+    return this.chunks[c].iv[index - this.chunks[c].start];
+  }
+
+  dio(index) {
+    const c = this._chunkOf(index);
+    return this.chunks[c].ud[index - this.chunks[c].start] >>> 24;
+  }
+
+  get(index) {
+    return { u: this.u(index), i: this.i(index), dio: this.dio(index) };
+  }
+
+  /** Двоичный поиск чанка по индексу пары. */
+  _chunkOf(index) {
+    if (index < 0 || index >= this.length) throw new RangeError('индекс вне записи');
+    let lo = 0, hi = this.chunks.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (this.chunks[mid].start <= index) lo = mid; else hi = mid - 1;
+    }
+    return lo;
+  }
+
+  /** Преобразование в PairStore (если нужно дальше работать как с живой записью). */
+  toStore() {
+    return PairStore.fromParts(this.chunks.map((c) => ({ count: c.count, ud: c.ud, iv: c.iv })));
+  }
+
+  /** Сколько пар в секунду следует из заголовка (для шкалы времени). */
+  get pairsPerSecond() {
+    const cfg = this.header.cfg || {};
+    return cfg.pairs_per_s || (cfg.time_us ? 1e6 / (2 * cfg.time_us) : null);
+  }
+}
+
+/** Разбор буфера/Blob целиком. */
+async function openRecord(source) {
+  const buffer = source instanceof ArrayBuffer
+    ? source
+    : (source.arrayBuffer ? await source.arrayBuffer() : new Uint8Array(source).buffer);
+  return new RecordFile(buffer);
+}
+
+/** Заголовок для новой записи (используется и при сохранении в память, и при потоковой записи в файл). */
+function makeMeta({
+  cfg = {}, calib = defaultCalibration(), device = {}, loss = {}, events = [], app = {}, created = null,
+} = {}) {
+  const timeUs = cfg.time_us || 84;
+  return {
+    format: 'pprec',
+    version: FORMAT_VERSION,
+    created: created || new Date().toISOString(),
+    app: { name: 'PowerProfiler recorder', stage: 3, ...app },
+    device,
+    cfg: {
+      time_us: timeUs,
+      clk_khz: cfg.clk_khz || 1300,
+      pktcnt: cfg.pktcnt || 20,
+      mode: cfg.mode || 'pairs24+dio',
+      group_bytes: 7,
+      pairs_per_block: Math.floor((cfg.pktcnt || 20) / 2),
+      pairs_per_s: cfg.pairs_per_s || 1e6 / (2 * timeUs),
+      ...cfg,
+    },
+    calib,
+    counts: { pairs: 0, blocks: 0, ...loss },
+    events,
+  };
+}
+
+Object.assign(exports, {"MAGIC":MAGIC,"FORMAT_VERSION":FORMAT_VERSION,"DEFAULT_HEADER_BYTES":DEFAULT_HEADER_BYTES,"HEADER_PREFIX_BYTES":HEADER_PREFIX_BYTES,"defaultCalibration":defaultCalibration,"buildHeader":buildHeader,"serializeParts":serializeParts,"serializeToBlob":serializeToBlob,"readHeader":readHeader,"RecordFile":RecordFile,"openRecord":openRecord,"makeMeta":makeMeta});
+},
+"store.js": function(exports, require) {
+
+/**
+ * Хранилище записанных пар U/I/DIO: компактные TypedArray-чанки.
+ *
+ * Этап 3 (PLAN.md): приём не зависит от рендера; запись не должна незаметно перезаписывать
+ * старые данные (никакого «короткого raw-ring» — только рост или явный отказ).
+ *
+ * Раскладка на пару — 8 байт:
+ *   ud  : Uint32Array — U24 в младших 24 битах, DIO в старших 8 битах;
+ *   iv  : Int32Array  — I24 со знаком.
+ * Чанки фиксированного размера (по умолчанию 65536 пар = 512 КиБ) — рост без копирования
+ * уже принятых данных и удобная основа для LOD-пирамиды Этапа 4.
+ */
+
+const CHUNK_PAIRS_DEFAULT = 1 << 16;   // 65536 пар = 512 КиБ на чанк
+const BYTES_PER_PAIR = 8;
+
+class PairStore {
+  /** @param {{chunkPairs?:number}} [opts] */
+  constructor(opts = {}) {
+    this.chunkPairs = opts.chunkPairs || CHUNK_PAIRS_DEFAULT;
+    if ((this.chunkPairs & (this.chunkPairs - 1)) !== 0) {
+      throw new Error('chunkPairs должно быть степенью двойки');
+    }
+    this.shift = Math.log2(this.chunkPairs);
+    this.mask = this.chunkPairs - 1;
+    /** @type {{ud:Uint32Array, iv:Int32Array}[]} */
+    this.chunks = [];
+    this.count = 0;
+  }
+
+  get length() {
+    return this.count;
+  }
+
+  /** Выделено байт под данные (без заголовков объектов). */
+  get bytes() {
+    return this.count === 0 && this.chunks.length === 0
+      ? 0
+      : this.chunks.length * this.chunkPairs * BYTES_PER_PAIR;
+  }
+
+  get chunkCount() {
+    return this.chunks.length;
+  }
+
+  _grow() {
+    this.chunks.push({
+      ud: new Uint32Array(this.chunkPairs),
+      iv: new Int32Array(this.chunkPairs),
+    });
+  }
+
+  /** Горячий путь: добавление одной пары. */
+  append(u, i, dio) {
+    const c = this.count >> this.shift;
+    if (c >= this.chunks.length) this._grow();
+    const off = this.count & this.mask;
+    this.chunks[c].ud[off] = (u & 0xFFFFFF) | ((dio & 0xFF) << 24);
+    this.chunks[c].iv[off] = i;
+    this.count++;
+  }
+
+  /** Чтение пары по индексу. */
+  u(index) {
+    const c = index >> this.shift;
+    return this.chunks[c].ud[index & this.mask] & 0xFFFFFF;
+  }
+
+  i(index) {
+    const c = index >> this.shift;
+    return this.chunks[c].iv[index & this.mask];
+  }
+
+  dio(index) {
+    const c = index >> this.shift;
+    return this.chunks[c].ud[index & this.mask] >>> 24;
+  }
+
+  /** Удобная форма для тестов и анализа. */
+  get(index) {
+    return { u: this.u(index), i: this.i(index), dio: this.dio(index) };
+  }
+
+  /** Перебор в порядке записи (без выделения объектов на каждую пару при useCallback). */
+  forEach(fn) {
+    for (let idx = 0; idx < this.count; idx++) fn(this.u(idx), this.i(idx), this.dio(idx), idx);
+  }
+
+  /** Части, из которых собирается файл записи (без копирования данных). */
+  parts() {
+    const out = [];
+    for (let c = 0; c < this.chunks.length; c++) {
+      const n = Math.min(this.chunkPairs, this.count - c * this.chunkPairs);
+      out.push({ count: n, ud: this.chunks[c].ud, iv: this.chunks[c].iv });
+    }
+    return out;
+  }
+
+  /** Восстановление хранилища из частей файла (используется при открытии записи). */
+  static fromParts(parts, chunkPairs = CHUNK_PAIRS_DEFAULT) {
+    const st = new PairStore({ chunkPairs });
+    for (const part of parts) {
+      let sourceOff = 0;
+      if (part.count > part.ud.length || part.count > part.iv.length) throw new Error('part count exceeds typed-array length');
+      const count = part.count;
+      while (sourceOff < count) {
+        let chunkIndex = st.count >> st.shift;
+        if (chunkIndex >= st.chunks.length) st._grow();
+        const chunkOff = st.count & st.mask;
+        const n = Math.min(count - sourceOff, st.chunkPairs - chunkOff);
+        st.chunks[chunkIndex].ud.set(part.ud.subarray(sourceOff, sourceOff + n), chunkOff);
+        st.chunks[chunkIndex].iv.set(part.iv.subarray(sourceOff, sourceOff + n), chunkOff);
+        st.count += n;
+        sourceOff += n;
+      }
+    }
+    return st;
+  }
+}
+
+/**
+ * Счётчики потерь и оценка пропущенных пар.
+ *
+ * Поток 0x3A не содержит номеров блоков, поэтому точная детекция возможна только по счётчикам
+ * прибора (CMD_DEV_STA) — либо, в будущем, по номерам блоков (0x3B, проект Этапа 2).
+ *
+ * Оценка «сколько пар пропущено» = (блоков записано + блоков потеряно) × пар_в_блоке − принято пар.
+ * В эту величину входит конвейерный задел (FIFO прибора + буферы драйвера, ~4 КБ ≈ 570 пар
+ * при pktcnt=20 — измерено на Этапе 1), поэтому значения меньше ~1000 пар потерей не являются.
+ * Чтобы уменьшить задел, снимок счётчиков на остановке делается после дренажа порта.
+ */
+class LossTracker {
+  constructor(pairsPerBlock = 10) {
+    this.pairsPerBlock = pairsPerBlock;
+    this.snapshots = [];      // [{counters, pairs, blocks}]
+    this.blocks = 0;          // принято кадров 0x3A
+    this.pairs = 0;           // принято пар
+    this.misaligned = 0;      // кадры с нарушением выравнивания
+    this.deviceErrors = 0;
+    this.seqGaps = 0;         // разрывы номеров блоков (если прошивка пришлёт 0x3B)
+    this.lastSeq = null;
+    this.seqLostBlocks = 0;
+  }
+
+  /** Снимок счётчиков прибора (вызывается на старте, по ходу и на остановке). */
+  snapshot(counters) {
+    if (!counters) return;
+    this.snapshots.push({ counters: { ...counters }, pairs: this.pairs, blocks: this.blocks });
+    if (this.snapshots.length > 64) this.snapshots.splice(1, this.snapshots.length - 32);
+  }
+
+  /** Учёт номера блока из 0x3B (резерв на будущее): разрыв = потеря. */
+  noteSeq(seq) {
+    if (this.lastSeq !== null) {
+      const gap = (seq - this.lastSeq) & 0xFFFF;
+      if (gap > 1) {
+        this.seqGaps++;
+        this.seqLostBlocks += gap - 1;
+      }
+    }
+    this.lastSeq = seq;
+  }
+
+  get estimate() {
+    const n = this.snapshots.length;
+    if (n < 2) return null;
+    const a = this.snapshots[0], b = this.snapshots[n - 1];
+    const ca = a.counters, cb = b.counters;
+    if (ca.blocksWritten == null || cb.blocksWritten == null ||
+        ca.blocksDropped == null || cb.blocksDropped == null) return null;
+    const written = cb.blocksWritten - ca.blocksWritten;
+    const dropped = cb.blocksDropped - ca.blocksDropped;
+    const pairsDelta = b.pairs - a.pairs;
+    const producedPairs = (written + dropped) * this.pairsPerBlock;
+    return {
+      blocksWritten: written,
+      blocksDropped: dropped,
+      pairsReceived: pairsDelta,
+      pairsProduced: producedPairs,
+      missingPairsUpperBound: Math.max(0, producedPairs - pairsDelta),
+      pipelineNote: 'включает конвейерный задел (FIFO + драйвер, ~4 КБ)',
+    };
+  }
+
+  get summary() {
+    return {
+      pairs: this.pairs,
+      blocks: this.blocks,
+      misaligned: this.misaligned,
+      deviceErrors: this.deviceErrors,
+      seqGaps: this.seqGaps,
+      seqLostBlocks: this.seqLostBlocks,
+      countersStart: this.snapshots.length ? this.snapshots[0].counters : null,
+      countersEnd: this.snapshots.length ? this.snapshots[this.snapshots.length - 1].counters : null,
+      // счётчики прошивки с правками Этапа 2 (у старой прошивки их нет — null)
+      readsLostRing: this.snapshots.length ? this.snapshots[this.snapshots.length - 1].counters.readsLostRing : null,
+      i2cErrors: this.snapshots.length ? this.snapshots[this.snapshots.length - 1].counters.i2cErrors : null,
+      estimate: this.estimate,
+    };
+  }
+}
+
+Object.assign(exports, {"CHUNK_PAIRS_DEFAULT":CHUNK_PAIRS_DEFAULT,"BYTES_PER_PAIR":BYTES_PER_PAIR,"PairStore":PairStore,"LossTracker":LossTracker});
+}};
+const cache = {};
+function require(id) { if (!id.endsWith('.js')) id += '.js'; if (!cache[id]) { const factory = factories[id]; if (!factory) throw new Error('Unknown module: ' + id); const exports = {}; cache[id] = exports; factory(exports, require); } return cache[id]; }
+return require("app.js");
+})();</script>
 </body>
 </html>

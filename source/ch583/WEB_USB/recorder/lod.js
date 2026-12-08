@@ -268,7 +268,66 @@ export class LodPyramid {
  * Стоимость O(число колонок × base) в точном режиме и O(число колонок) в режиме пирамиды —
  * то есть не зависит от длины записи.
  */
+function buildAbsoluteColumns(pyramid, source, { from, to, columns }) {
+  const span = Math.max(1, to - from), step = span / columns;
+  const out = { absolute: true, raw: false, columns, step, from, to, level: -1, filled: 0,
+    minU: new Int32Array(columns), maxU: new Int32Array(columns), minI: new Int32Array(columns), maxI: new Int32Array(columns),
+    meanU: new Int32Array(columns), meanI: new Int32Array(columns), dioOr: new Uint8Array(columns), dioAnd: new Uint8Array(columns),
+    dioChanges: new Uint8Array(columns), dioChangedMask: new Uint8Array(columns), dioExact: null, dioExactValid: null };
+  out.minU.fill(0x7fffffff); out.maxU.fill(-0x7fffffff);
+  out.minI.fill(0x7fffffff); out.maxI.fill(-0x7fffffff);
+  if (step <= pyramid.base) {
+    out.raw = true;
+    const exactDio = step <= 1;
+    if (exactDio) { out.dioExact = new Uint8Array(columns); out.dioExactValid = new Uint8Array(columns); }
+    const colCount = new Uint32Array(columns);
+    let prev = null;
+    const first = Math.max(source.start, Math.floor(from));
+    const end = Math.min(source.length, Math.ceil(to));
+    for (let k = first; k < end; k++) {
+      const u = source.u(k), i = source.i(k), d = source.dio(k);
+      const c0 = Math.min(columns - 1, Math.max(0, Math.floor((k - from) / step)));
+      const c1 = Math.min(columns - 1, Math.max(c0, Math.floor((k + 1 - from) / step - 1e-9)));
+      for (let c = c0; c <= c1; c++) {
+        if (u < out.minU[c]) out.minU[c] = u;
+        if (u > out.maxU[c]) out.maxU[c] = u;
+        if (i < out.minI[c]) out.minI[c] = i;
+        if (i > out.maxI[c]) out.maxI[c] = i;
+        const n = ++colCount[c];
+        out.meanU[c] += Math.round((u - out.meanU[c]) / n);
+        out.meanI[c] += Math.round((i - out.meanI[c]) / n);
+        out.dioOr[c] |= d;
+        out.dioAnd[c] = n === 1 ? d : out.dioAnd[c] & d;
+        if (exactDio) { out.dioExact[c] = d; out.dioExactValid[c] = 1; }
+        if (out.filled < c + 1) out.filled = c + 1;
+      }
+      if (prev !== null && prev !== d) {
+        if (out.dioChanges[c0] < 255) out.dioChanges[c0]++;
+        out.dioChangedMask[c0] |= prev ^ d;
+      }
+      prev = d;
+    }
+    for (let c = 0; c < columns; c++) if (!colCount[c]) {
+      out.minU[c] = out.maxU[c] = out.minI[c] = out.maxI[c] = 0x7fffffff;
+    }
+    return out;
+  }
+  for (let c = 0; c < columns; c++) {
+    const a = Math.max(source.start, Math.floor(from + c * step));
+    const b = Math.min(source.length, Math.ceil(from + (c + 1) * step));
+    const m = pyramid.query(source, a, b);
+    if (!m.pairs) { out.minU[c] = out.maxU[c] = out.minI[c] = out.maxI[c] = 0x7fffffff; out.dioAnd[c] = 0; continue; }
+    out.minU[c] = m.minU; out.maxU[c] = m.maxU; out.minI[c] = m.minI; out.maxI[c] = m.maxI;
+    out.meanU[c] = Math.round(m.avgU); out.meanI[c] = Math.round(m.avgI); out.dioOr[c] = m.dioOr; out.dioAnd[c] = m.dioAnd;
+    out.dioChanges[c] = Math.min(255, m.dioChanges); out.dioChangedMask[c] = m.dioChangedMask || 0; out.filled = c + 1;
+  }
+  const level = Math.max(0, Math.floor(Math.log2(Math.max(1, step / pyramid.base))));
+  out.level = level;
+  return out;
+}
+
 export function buildColumns(pyramid, source, { from, to, columns, forceLod = false } = {}) {
+  if (pyramid.absolute) return buildAbsoluteColumns(pyramid, source, { from, to, columns });
   const span = Math.max(1, to - from);
   const step = span / columns;
   const out = {

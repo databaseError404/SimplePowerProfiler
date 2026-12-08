@@ -14,6 +14,7 @@ export class Viewport {
    */
   constructor(opts = {}) {
     this.pairs = opts.pairs || 0;
+    this.startPair = opts.startPair || 0;
     this.pairsPerSecond = opts.pairsPerSecond || 1000;
     this.minSpan = opts.minSpan || 8;
     this.followLatest = false;
@@ -38,16 +39,21 @@ export class Viewport {
   }
 
   /** Обновить общее число пар (при записи растёт). */
-  setPairs(n, { keepSpan = true } = {}) {
+  setPairs(n, { keepSpan = true, startPair = this.startPair } = {}) {
     const prev = this.pairs;
-    this.pairs = Math.max(0, n);
+    const oldFrom = this.from, oldTo = this.to;
+    this.pairs = Math.max(startPair, n);
+    this.startPair = Math.max(0, startPair);
     if (!keepSpan || prev === 0) {
-      this.from = 0;
-      this.to = Math.max(this.minSpan, this.pairs || this.minSpan);
-    } else if (this.followLatest) {
-      this.followTick();
+      this.from = this.startPair;
+      this.to = Math.max(this.startPair + this.minSpan, this.pairs);
+    } else if (this.followLatest) this.followTick();
+    else if (oldFrom < this.startPair) {
+      this.from = this.startPair;
+      this.to = Math.min(this.pairs, Math.max(this.startPair + this.minSpan, oldTo));
     }
     this.clamp();
+    return { evicted: oldFrom < this.startPair, fullyEvicted: oldTo <= this.startPair };
   }
 
   setRange(from, to) {
@@ -58,8 +64,8 @@ export class Viewport {
 
   /** Показать всё. */
   fit() {
-    this.from = 0;
-    this.to = Math.max(this.minSpan, this.pairs || this.minSpan);
+    this.from = this.startPair;
+    this.to = Math.max(this.startPair + this.minSpan, this.pairs);
     this.followLatest = false;
   }
 
@@ -100,28 +106,19 @@ export class Viewport {
   followTick() {
     if (!this.followLatest) return;
     const span = this.span;
-    this.to = Math.max(this.minSpan, this.pairs);
+    this.to = Math.max(this.startPair + this.minSpan, this.pairs);
     this.from = this.to - span;
     this.clamp();
   }
 
   clamp() {
-    const total = Math.max(this.pairs, this.minSpan);
-    if (this.to - this.from < this.minSpan) {
-      this.to = this.from + this.minSpan;
-    }
-    if (this.to - this.from > total) {
-      this.to = this.from + total;
-    }
-    if (this.from < 0) {
-      this.to -= this.from;
-      this.from = 0;
-    }
-    if (this.to > total) {
-      this.from -= (this.to - total);
-      this.to = total;
-      if (this.from < 0) this.from = 0;
-    }
+    const lower = this.startPair;
+    const upper = Math.max(this.pairs, lower + this.minSpan);
+    const total = upper - lower;
+    if (this.to - this.from < this.minSpan) this.to = this.from + this.minSpan;
+    if (this.to - this.from > total) this.to = this.from + total;
+    if (this.from < lower) { this.to += lower - this.from; this.from = lower; }
+    if (this.to > upper) { this.from -= this.to - upper; this.to = upper; if (this.from < lower) this.from = lower; }
     return this;
   }
 
@@ -143,7 +140,7 @@ export class Viewport {
   get state() {
     return {
       from: this.from, to: this.to, span: this.span,
-      pairs: this.pairs, followLatest: this.followLatest,
+      pairs: this.pairs, startPair: this.startPair, followLatest: this.followLatest,
       startTime: this.startTime, endTime: this.endTime,
     };
   }

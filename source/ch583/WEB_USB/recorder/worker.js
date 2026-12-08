@@ -13,17 +13,23 @@
  */
 
 import { Recorder, StreamSink } from './recorder.js';
-import { DEFAULT_HEADER_BYTES, openRecord, RecordFile } from './recordfile.js';
+import { DEFAULT_HEADER_BYTES, openRecord, RecordFile, serializeParts } from './recordfile.js';
 import { LodPyramid } from './lod.js';
 import { Viewport } from './viewport.js';
 import { ChartRenderer } from './render.js';
 import { windowMetrics, recordMetrics } from './metrics.js';
+import { RingPairStore, RingLodPyramid, ringSource } from './ring.js';
 
 let rec = null;
 let sink = null;
 let cfg = null;
 let recording = false;
 let lastStatsSent = 0;
+let lastFrameSent = 0;
+let lastMetricsSent = 0;
+let ringCapacity = 1;
+let autoFit = true;
+let evictionNoticeActive = false;
 
 // Просмотр: источник — либо живая запись (rec.store), либо открытый файл.
 let source = null;            // {u,i,dio,length}
@@ -65,11 +71,11 @@ function sendStats(force = false) {
 /** Переключить источник просмотра на живую запись. */
 function useRecording() {
   if (!rec) return;
-  source = rec.store;
+  source = rec.store instanceof RingPairStore ? ringSource(rec.store) : rec.store;
   pyramid = rec.pyramid;
   fileHeader = null;
   viewport.pairsPerSecond = 1e6 / (2 * (rec.cfg.time_us || 84));
-  viewport.setPairs(rec.store.length);
+  viewport.setPairs(source.length, { startPair: source.start || 0 });
 }
 
 function ensureRenderer() {
@@ -111,10 +117,10 @@ function renderFrame(extra = {}) {
 /** Метрики окна и всей записи (по запросу — средние считаются по сырым парам). */
 function sendMetrics(withAvg = false) {
   if (!source || !pyramid) return;
-  const from = Math.max(0, Math.floor(viewport.from));
+  const from = Math.max(source.start || 0, Math.floor(viewport.from));
   const to = Math.min(source.length, Math.ceil(viewport.to));
   const win = windowMetrics(pyramid, source, from, to, { withAvg, maxPairsForAvg: 500000 });
-  const all = recordMetrics(pyramid, calib);
+  const all = recordMetrics(pyramid, calib, source);
   lastMetrics = { win, all, from, to };
   post({ type: 'metrics', win, all, from, to, pps: viewport.pairsPerSecond });
 }
@@ -126,14 +132,20 @@ self.onmessage = async (ev) => {
       case 'init': {
         if (sink) { await sink.abort(); sink = null; }
         cfg = m.cfg;
+        ringCapacity = Math.max(1, m.ringCapacity || Math.ceil((1e6 / (2 * cfg.timeUs)) * 300));
+        autoFit = true;
         rec = new Recorder({
-          pktcnt: cfg.pktcnt,
-          timeUs: cfg.timeUs,
-          clkKhz: cfg.clkKhz,
+          pktcnt: cfg.pktcnt, timeUs: cfg.timeUs, clkKhz: cfg.clkKhz,
           groupBytes: cfg.groupBytes || 7,
-          chunkPairs: cfg.chunkPairs || (1 << 16),
+          store: new RingPairStore(ringCapacity), pyramid: new RingLodPyramid(ringCapacity),
+          onFrame: (cmd, payload) => post({ type: 'frame-cmd', cmd, payload }),
         });
+        rec.acceptPairs = false;
         calib = m.calib || calib;
+        viewport = new Viewport({ pairs: 0, pairsPerSecond: 1e6 / (2 * cfg.timeUs) });
+        viewport.setFollowLatest(m.followLatest !== false);
+        viewport.fit();
+        renderer = null;
         useRecording();
         post({ type: 'ready', caps: { fileSystem: typeof FileSystemFileHandle !== 'undefined',
                                       offscreen: typeof OffscreenCanvas !== 'undefined' } });
@@ -151,6 +163,7 @@ self.onmessage = async (ev) => {
         rec.device = m.device || {};
         rec.startedAt = performance.now();
         recording = true;
+        rec.acceptPairs = true;
         useRecording();
         post({ type: 'started' });
         break;
@@ -160,8 +173,23 @@ self.onmessage = async (ev) => {
         if (!rec) break;
         rec.push(new Uint8Array(m.buffer));
         if (recording) {
-          viewport.setPairs(rec.store.length);
-          viewport.followTick();
+          const oldStart = viewport.startPair;
+          const clamp = viewport.setPairs(source.length, { startPair: source.start });
+          if (autoFit) viewport.fit();
+          else if (viewport.followLatest) viewport.followTick();
+          if (!autoFit && !viewport.followLatest && clamp.evicted && oldStart !== source.start && !evictionNoticeActive) {
+            evictionNoticeActive = true;
+            post({ type: 'evicted-view', start: source.start, seconds: source.start / viewport.pairsPerSecond, fully: clamp.fullyEvicted });
+          }
+          const now = performance.now();
+          if (now - lastFrameSent >= 100) {
+            lastFrameSent = now;
+            renderFrame();
+          }
+          if (now - lastMetricsSent >= 500) {
+            lastMetricsSent = now;
+            sendMetrics(false);
+          }
         }
         sendStats();
         break;
@@ -177,6 +205,7 @@ self.onmessage = async (ev) => {
 
       case 'finish': {
         recording = false;
+        rec.acceptPairs = false;
         rec.stop();
         let bytesWritten = null;
         if (sink) {
@@ -185,15 +214,32 @@ self.onmessage = async (ev) => {
             device: m.device || rec.device,
           }));
         }
-        viewport.setPairs(rec.store.length);
+        viewport.setPairs(source.length, { startPair: source.start || 0 });
+        renderFrame();
+        sendMetrics(false);
         post({ type: 'finished', stats: rec.stats, bytesWritten });
         break;
       }
 
       case 'save-blob': {
-        const parts = rec.fileParts(m.headerBytes || DEFAULT_HEADER_BYTES, { device: m.device || rec.device });
+        let parts;
+        let pairs;
+        if (source === rec.store || source?.ringStore === rec.store) {
+          parts = rec.fileParts(m.headerBytes || DEFAULT_HEADER_BYTES, { device: m.device || rec.device });
+          pairs = rec.store.length;
+        } else {
+          const openFile = source?.recordFile || (source instanceof RecordFile ? source : null);
+          const store = openFile
+            ? { length: openFile.length, parts: () => openFile.chunks.map(({ count, ud, iv }) => ({ count, ud, iv })) }
+            : source;
+          pairs = store?.length || 0;
+          const meta = openFile
+            ? { ...openFile.header, counts: { ...(openFile.header.counts || {}), pairs } }
+            : fileHeader || rec.meta({ app: { snapshot: true } });
+          parts = serializeParts(store || rec.store, meta, m.headerBytes || DEFAULT_HEADER_BYTES);
+        }
         const blob = new Blob(parts, { type: 'application/octet-stream' });
-        post({ type: 'blob', blob, pairs: rec.store.length });
+        post({ type: 'blob', blob, pairs });
         break;
       }
 
@@ -201,9 +247,15 @@ self.onmessage = async (ev) => {
         if (sink) { await sink.abort(); sink = null; }
         rec = new Recorder({
           pktcnt: cfg.pktcnt, timeUs: cfg.timeUs, clkKhz: cfg.clkKhz,
-          groupBytes: cfg.groupBytes || 7, chunkPairs: cfg.chunkPairs || (1 << 16),
+          groupBytes: cfg.groupBytes || 7,
+          store: new RingPairStore(ringCapacity), pyramid: new RingLodPyramid(ringCapacity),
+          onFrame: (cmd, payload) => post({ type: 'frame-cmd', cmd, payload }),
         });
+        rec.acceptPairs = false;
         useRecording();
+        renderer = null;
+        renderFrame();
+        sendMetrics(false);
         post({ type: 'reset-ok' });
         break;
       }
@@ -211,19 +263,21 @@ self.onmessage = async (ev) => {
       case 'open-file': {
         // Главный поток передаёт содержимое файла как ArrayBuffer (без копирования).
         const file = await openRecord(m.buffer);
-        source = file;
+        const offset = file.header.retention?.absolute_start_index || 0;
+        source = { start: offset, length: offset + file.length, recordFile: file,
+          u: (k) => file.u(k - offset), i: (k) => file.i(k - offset), dio: (k) => file.dio(k - offset) };
         calib = file.header.calib || calib;
         fileHeader = file.header;
-        pyramid = new LodPyramid({ base: 64 });
+        pyramid = new RingLodPyramid(Math.max(1, file.length));
         const total = file.length;
         const chunk = 250_000;
         for (let off = 0; off < total; off += chunk) {
           const to = Math.min(off + chunk, total);
-          pyramid.addFrom(file, off, to);
+          for (let k = off; k < to; k++) pyramid.addPair(file.u(k), file.i(k), file.dio(k), offset + k);
           post({ type: 'progress', what: 'lod', done: to, total });
           await new Promise((r) => setTimeout(r, 0));
         }
-        viewport = new Viewport({ pairs: total, pairsPerSecond: file.pairsPerSecond || 1000 });
+        viewport = new Viewport({ pairs: offset + total, startPair: offset, pairsPerSecond: file.pairsPerSecond || 1000 });
         viewport.fit();
         renderer = null;             // источник сменился — пересоздать рендерер
         post({ type: 'file-opened', header: file.header, length: total, truncatedTail: file.truncatedTail });
@@ -233,7 +287,8 @@ self.onmessage = async (ev) => {
       }
 
       case 'viewport': {
-        if (m.fit) viewport.fit();
+        if (m.autoFit !== undefined) autoFit = !!m.autoFit;
+        if (m.fit) { autoFit = true; evictionNoticeActive = false; viewport.fit(); }
         if (m.setRange) viewport.setRange(m.setRange[0], m.setRange[1]);
         if (m.zoomAt) viewport.zoomAt(m.zoomAt.x, m.zoomAt.factor, m.zoomAt.width);
         if (m.panByPixels) viewport.panByPixels(m.panByPixels.dx, m.panByPixels.width);
@@ -246,7 +301,7 @@ self.onmessage = async (ev) => {
 
       case 'sample': {
         if (!source || !source.length) break;
-        const idx = Math.max(0, Math.min(source.length - 1, Math.round(viewport.xToPair(m.x, m.width))));
+        const idx = Math.max(source.start || 0, Math.min(source.length - 1, Math.round(viewport.xToPair(m.x, m.width))));
         const sample = {
           pair: idx,
           u: source.u(idx), i: source.i(idx), dio: source.dio(idx),

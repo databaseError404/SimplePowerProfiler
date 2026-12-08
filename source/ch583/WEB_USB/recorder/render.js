@@ -117,6 +117,10 @@ export function computeScales(cols, calib, { overlay = false, clip = 0.005 } = {
   return res;
 }
 
+export function computeRendererScales(cols, calib, { overlay = false } = {}) {
+  return computeScales(cols, calib, { overlay, clip: cols.absolute ? 0 : 0.005 });
+}
+
 /**
  * Модель дорожки DIO для отрисовки (чистая функция — тестируется без canvas).
  *
@@ -135,6 +139,7 @@ export function dioLaneModel(cols, bit) {
   if (cols.raw && cols.step <= 1 && cols.dioExact) {
     let run = null;
     for (let c = 0; c < cols.columns; c++) {
+      if (cols.dioExactValid && !cols.dioExactValid[c]) { run = null; continue; }
       const on = (cols.dioExact[c] & mask) !== 0;
       if (run && run.on === on) run.x1 = c;
       else { run = { x0: c, x1: c, on }; levels.push(run); }
@@ -217,7 +222,7 @@ export class ChartRenderer {
   draw(viewport, opts = {}) {
     const t0 = performance.now();
     const columns = Math.max(2, Math.floor(opts.columns || this.width || 800));
-    const from = Math.max(0, Math.floor(viewport.from));
+    const from = Math.max(this.source.start || 0, Math.floor(viewport.from));
     const to = Math.min(this.source.length, Math.ceil(viewport.to));
     const cols = from < to ? buildColumns(this.pyramid, this.source, { from, to, columns }) : null;
     const t1 = performance.now();
@@ -269,7 +274,7 @@ export class ChartRenderer {
 
     const prof = this.profile = {};
     let t = performance.now();
-    const scales = computeScales(cols, this.calib, { overlay: this.overlay });
+    const scales = computeRendererScales(cols, this.calib, { overlay: this.overlay });
     prof.scales = performance.now() - t;
     t = performance.now();
     if (this.overlay) {
@@ -493,13 +498,14 @@ export class ChartRenderer {
     const ctx = this.ctx;
     const w = this.width;
     const total = this.source.length;
+    const first = this.source.start || 0;
     ctx.fillStyle = '#0b0d10';
     ctx.fillRect(0, area.top, w, area.bottom - area.top);
-    if (total > 0) {
+    if (total > first) {
       // Обзор: всегда через LOD (иначе на короткой записи он читал бы все сырые пары каждый кадр).
       const ovCols = Math.max(2, Math.floor(w / 2));   // обзор — полоска, лишняя детализация не нужна
       const cols = buildColumns(this.pyramid, this.source,
-        { from: 0, to: total, columns: ovCols, forceLod: true });
+        { from: first, to: total, columns: ovCols, forceLod: true });
       let uMin = Infinity, uMax = -Infinity;
       for (let c = 0; c < cols.columns; c++) {
         if (cols.minU[c] === 0x7FFFFFFF) continue;
@@ -559,7 +565,7 @@ export class ChartRenderer {
 
   sampleAt(pairIndex) {
     if (this.source.length === 0) return null;
-    const idx = Math.max(0, Math.min(this.source.length - 1, Math.round(pairIndex)));
+    const idx = Math.max(this.source.start || 0, Math.min(this.source.length - 1, Math.round(pairIndex)));
     return {
       pair: idx,
       u: this.source.u(idx), i: this.source.i(idx), dio: this.source.dio(idx),

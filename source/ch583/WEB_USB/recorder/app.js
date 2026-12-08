@@ -35,6 +35,13 @@ const state = {
   lastFrame: null,
   frameTimes: [],
   source: 'live',
+  sourceStats: null,
+  starting: false,
+  stopping: false,
+  stopAcknowledged: true,
+  silentStop: false,
+  hardwareStopUnconfirmed: false,
+  workerWaiters: new Map(),
 };
 
 const SPEEDS = [
@@ -63,9 +70,23 @@ const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v) ? '�
 
 // ---------------------------------------------------------------- воркер
 const worker = new Worker('./worker.js', { type: 'module' });
-worker.onerror = (e) => logErr(`воркер не загрузился: ${e.message || e.type || 'ошибка'} `
-  + `(${e.filename || '?'}:${e.lineno || '?'})`);
-worker.onmessageerror = (e) => logErr('сообщение воркера не разобрано: ' + e);
+function rejectWorkerWaiters(error) {
+  for (const [type, waiter] of state.workerWaiters) {
+    clearTimeout(waiter.timer);
+    waiter.reject(error);
+    state.workerWaiters.delete(type);
+  }
+}
+worker.onerror = (e) => {
+  const error = new Error(`воркер не загрузился: ${e.message || e.type || 'ошибка'} (${e.filename || '?'}:${e.lineno || '?'})`);
+  logErr(error.message);
+  rejectWorkerWaiters(error);
+};
+worker.onmessageerror = (e) => {
+  const error = new Error('сообщение воркера не разобрано: ' + e);
+  logErr(error.message);
+  rejectWorkerWaiters(error);
+};
 // Стартовая инициализация воркера: нужна и для просмотра открытого файла/демо-данных
 // (при старте записи конфигурация пересоздаётся заново — см. startRecording).
 worker.postMessage({ type: 'init', cfg: state.cfg, calib: defaultCalibration(state.cfg.shuntOhm) });
@@ -74,6 +95,13 @@ const ctx2d = canvas.getContext('2d');
 
 worker.onmessage = (ev) => {
   const m = ev.data;
+  const waiter = state.workerWaiters.get(m.type);
+  if (waiter) {
+    state.workerWaiters.delete(m.type);
+    clearTimeout(waiter.timer);
+    waiter.resolve(m);
+  }
+  if (m.type === 'error') rejectWorkerWaiters(new Error(m.message || 'worker error'));
   switch (m.type) {
     case 'ready':
       log('воркер готов (потоковая запись: ' + (m.caps.fileSystem ? 'да' : 'нет')
@@ -104,6 +132,9 @@ worker.onmessage = (ev) => {
     case 'frame-cmd':
       onDeviceFrame(m.cmd, m.payload);
       break;
+    case 'evicted-view':
+      log(`фрагмент графика ${m.fully ? 'вытеснен' : 'частично вытеснен'} кольцом; показ ограничен от ${m.seconds.toFixed(2)} с`);
+      break;
     case 'progress':
       $('progress').textContent = `построение LOD: ${Math.round((m.done / m.total) * 100)} %`;
       break;
@@ -111,6 +142,10 @@ worker.onmessage = (ev) => {
       $('progress').textContent = '';
       log(`запись открыта: ${m.length.toLocaleString('ru-RU')} пар`
         + (m.truncatedTail ? ` (файл обрезан, хвост ${m.truncatedTail})` : ''));
+      $('stPairs').textContent = m.length.toLocaleString('ru-RU');
+      $('butSave').disabled = m.length === 0;
+      state.sourceStats = { received: m.header?.retention?.received_total ?? m.length,
+        evicted: m.header?.retention?.evicted_pairs ?? 0 };
       state.source = 'file';
       $('stSource').textContent = 'открытый файл';
       break;
@@ -120,11 +155,24 @@ worker.onmessage = (ev) => {
       $('butStart').disabled = true;
       $('butStop').disabled = false;
       $('stSource').textContent = 'живая запись';
-      log('запись начата');
+      log('измерение начато');
       break;
     case 'finished':
-      log('запись остановлена: ' + m.stats.pairs + ' пар'
-        + (m.bytesWritten != null ? ', в файл записано ' + m.bytesWritten + ' Б' : ''));
+      state.stats = m.stats;
+      state.recording = false;
+      state.stopping = false;
+      $('butStart').disabled = !state.port || state.hardwareStopUnconfirmed;
+      $('butStop').disabled = true;
+      $('butSave').disabled = m.stats.pairs === 0;
+      setConfigDisabled(false);
+      if (state.stopAcknowledged) {
+        if (!state.silentStop) log('измерение остановлено и зафиксировано: ' + m.stats.pairs + ' пар');
+      }
+      else {
+        state.hardwareStopUnconfirmed = true;
+        logErr('буфер зафиксирован (' + m.stats.pairs + ' пар), но прибор НЕ подтвердил остановку. Не запускайте новое измерение; отключите и переподключите прибор, затем остановите его.');
+        $('butStart').disabled = true;
+      }
       renderStats();
       break;
     case 'blob': {
@@ -138,7 +186,10 @@ worker.onmessage = (ev) => {
     }
     case 'reset-ok':
       state.source = 'live';
+      state.sourceStats = null;
       $('stSource').textContent = 'живая запись';
+      $('stPairs').textContent = '0';
+      $('butSave').disabled = true;
       break;
     case 'log':
       log(m.text);
@@ -247,7 +298,7 @@ function sendCmd(bytes, expect, timeoutMs = 1500, retries = 2) {
 // ---------------------------------------------------------------- порт
 async function connect() {
   if (!('serial' in navigator)) {
-    logErr('Web Serial недоступен: нужен Chrome/Edge и https:// или localhost');
+    logErr('Web Serial недоступен: используйте актуальный Chrome или Edge; локальное открытие поддерживается в Windows.');
     return;
   }
   try {
@@ -256,7 +307,7 @@ async function connect() {
     state.writer = state.port.writable.getWriter();
     state.reader = state.port.readable.getReader();
     $('butConnect').value = 'Отключить';
-    $('butStart').disabled = false;
+    $('butStart').disabled = !!state.hardwareStopUnconfirmed;
     log('порт открыт (DTR включён → прибор подаёт питание на INA228)');
     state.reading = true;
     readLoop();
@@ -274,12 +325,21 @@ async function connect() {
       state.proto = 1;
       log('прошивка без CMD_DEV_PVER (версия протокола 1): счётчики потерь кольца недоступны');
     }
+    if (state.hardwareStopUnconfirmed) {
+      const stopped = await sendCmd(new Uint8Array([1, CMD.CFG, 0]), CMD.CFG, 1500, 1);
+      if (stopped && !(stopped.cmd & CMD.ERR_FLAG)) {
+        state.hardwareStopUnconfirmed = false;
+        $('butStart').disabled = false;
+        log('прибор подтвердил остановку после переподключения; можно начинать измерение');
+      } else logErr('прибор всё ещё не подтвердил остановку; запуск измерения заблокирован');
+    }
   } catch (e) {
     logErr('не удалось открыть порт: ' + e);
   }
 }
 
 async function disconnect() {
+  if (state.starting || state.stopping) { logErr('дождитесь завершения операции измерения'); return; }
   try {
     await stopRecording(true);
     state.reading = false;
@@ -311,82 +371,134 @@ async function readLoop() {
   }
 }
 
-// ---------------------------------------------------------------- запись
+// ---------------------------------------------------------------- захват в RAM
+function setConfigDisabled(disabled) {
+  for (const id of ['speed', 'retention', 'clk', 'pktcnt', 'shunt']) $(id).disabled = disabled;
+}
+
+function waitForWorker(type, timeoutMs = 5000) {
+  if (state.workerWaiters.has(type)) return Promise.reject(new Error(`уже ожидается ответ Worker: ${type}`));
+  return new Promise((resolve, reject) => {
+    const waiter = { resolve, reject, timer: null };
+    waiter.timer = setTimeout(() => {
+      if (state.workerWaiters.get(type) !== waiter) return;
+      state.workerWaiters.delete(type);
+      reject(new Error(`таймаут ожидания Worker: ${type}`));
+    }, timeoutMs);
+    state.workerWaiters.set(type, waiter);
+  });
+}
+
+function hasBuffer() {
+  return Number(($('stPairs').textContent || '').replace(/\D/g, '')) > 0;
+}
+
 async function startRecording() {
-  if (!state.port) { logErr('сначала подключите прибор'); return; }
+  if (!state.port || state.starting || state.recording || state.stopping) return;
+  if (state.hardwareStopUnconfirmed) { logErr('запуск заблокирован: сначала переподключите прибор и подтвердите остановку'); return; }
+  if (hasBuffer() && !window.confirm('Начать новое измерение? Текущий буфер RAM будет заменён и потерян. Сохраните его или подтвердите замену.')) return;
   const pktcnt = Number($('pktcnt').value);
   if (pktcnt % 2 !== 0 || pktcnt < 2 || pktcnt > 34) {
     logErr('pktcnt должен быть чётным и не больше 34 (иначе прошивка выходит за буфер — Этап 2)');
     return;
   }
+  state.starting = true;
+  $('butStart').disabled = true;
+  setConfigDisabled(true);
+  $('butStop').disabled = true;
   state.cfg = {
-    timeUs: Number($('speed').value),
-    clkKhz: Number($('clk').value),
-    pktcnt,
-    shuntOhm: Number($('shunt').value),
-    groupBytes: 7,
+    timeUs: Number($('speed').value), clkKhz: Number($('clk').value), pktcnt,
+    shuntOhm: Number($('shunt').value), groupBytes: 7,
   };
-  state.streaming = $('toFile').checked && typeof window.showSaveFilePicker === 'function';
-  worker.postMessage({ type: 'init', cfg: state.cfg, calib: defaultCalibration(state.cfg.shuntOhm) });
-  await new Promise((r) => setTimeout(r, 50));
-
-  if (state.streaming) {
-    try {
-      state.fileHandle = await window.showSaveFilePicker({
-        suggestedName: suggestName(null),
-        types: [{ description: 'Запись PowerProfiler', accept: { 'application/octet-stream': ['.pprec'] } }],
-      });
-      worker.postMessage({ type: 'file-handle', handle: state.fileHandle });
-      await new Promise((r) => setTimeout(r, 100));
-    } catch (e) {
-      logErr('файл не выбран — запись пойдёт в память: ' + e);
-      state.streaming = false;
+  const ringCapacity = Math.max(1, Math.ceil((1e6 / (2 * state.cfg.timeUs)) * Number($('retention').value)));
+  try {
+    state.followLatest = $('follow').checked;
+    const ready = waitForWorker('ready');
+    state.stats = null;
+    worker.postMessage({ type: 'init', cfg: state.cfg, calib: defaultCalibration(state.cfg.shuntOhm),
+      followLatest: state.followLatest, ringCapacity });
+    await ready;
+    worker.postMessage({ type: 'start', device: state.device });
+    state.recording = true;
+    state.source = 'live';
+    state.sourceStats = null;
+    $('stSource').textContent = 'живое измерение';
+    $('stPairs').textContent = '0';
+    $('butStop').disabled = false;
+    $('butSave').disabled = true;
+    const frd = await sendCmd(new Uint8Array([1, CMD.FRD, 2]), CMD.FRD);
+    if (!frd) throw new Error('прибор не подтвердил формат потока');
+    const resp = await sendCmd(buildCfgPacket(state.cfg), CMD.CFG);
+    if (!resp) throw new Error('прибор не подтвердил конфигурацию');
+    if (resp.cmd & CMD.ERR_FLAG) throw new Error('прибор отверг конфигурацию (для 50 мкс нужен clk ≥ 1400 кГц)');
+    $('butStop').disabled = false;
+    const p = resp.payload;
+    log(`конфигурация принята: pktcnt=${p[0]} time=${p[2] | (p[3] << 8)} мкс clk=${p[4] | (p[5] << 8)} кГц`);
+    log(`измерение в RAM: ${(1e6 / (2 * state.cfg.timeUs)).toFixed(1)} пар/с, шунт ${state.cfg.shuntOhm} Ом`);
+    state.statusTimer = setInterval(() => {
+      if (state.recording) sendCmd(new Uint8Array([0, CMD.STA]), CMD.STA, 1000, 1);
+    }, 2000);
+    worker.postMessage({ type: 'viewport', followLatest: state.followLatest, fit: true, render: true });
+  } catch (e) {
+    logErr('не удалось начать измерение: ' + e.message);
+    state.starting = false;
+    if (state.recording) await stopRecording(true);
+  } finally {
+    state.starting = false;
+    if (!state.recording && !state.stopping) {
+      $('butStart').disabled = !state.port || state.hardwareStopUnconfirmed;
+      setConfigDisabled(false);
     }
   }
-
-  worker.postMessage({ type: 'start', device: state.device });
-  await sendCmd(new Uint8Array([1, CMD.FRD, 2]), CMD.FRD);
-  const resp = await sendCmd(buildCfgPacket(state.cfg), CMD.CFG);
-  if (!resp) { logErr('прибор не подтвердил конфигурацию'); return; }
-  if (resp.cmd & CMD.ERR_FLAG) {
-    logErr('прибор отверг конфигурацию (для 50 мкс нужен clk ≥ 1400 кГц)');
-    return;
-  }
-  const p = resp.payload;
-  log(`конфигурация принята: pktcnt=${p[0]} time=${p[2] | (p[3] << 8)} мкс clk=${p[4] | (p[5] << 8)} кГц`);
-  log(`ожидаемая частота пар: ${(1e6 / (2 * state.cfg.timeUs)).toFixed(1)} пар/с, шунт ${state.cfg.shuntOhm} Ом`);
-
-  state.statusTimer = setInterval(() => {
-    if (state.recording) sendCmd(new Uint8Array([0, CMD.STA]), CMD.STA, 1000, 1);
-  }, 2000);
-  $('butSave').disabled = false;
-  state.followLatest = $('follow').checked;
-  worker.postMessage({ type: 'viewport', followLatest: state.followLatest, render: true });
 }
 
 async function stopRecording(silent = false) {
-  if (!state.recording) return;
+  if (!state.recording || state.stopping || state.starting) return;
+  state.stopAcknowledged = true;
+  state.silentStop = silent;
+  state.stopping = true;
+  $('butStop').disabled = true;
+  $('butStart').disabled = true;
   clearInterval(state.statusTimer);
   state.statusTimer = null;
-  await new Promise((r) => setTimeout(r, 700));
-  await sendCmd(new Uint8Array([0, CMD.STA]), CMD.STA, 1000, 2);
-  await new Promise((r) => setTimeout(r, 200));
-  worker.postMessage({ type: 'finish', device: state.device });
-  await sendCmd(new Uint8Array([1, CMD.CFG, 0]), CMD.CFG, 1000, 1);
-  state.recording = false;
-  $('butStart').disabled = false;
-  $('butStop').disabled = true;
-  if (!silent) log('измерение остановлено (pktcnt=0)');
+  try {
+    // Stop the instrument first; keep parsing all replies/status frames while draining the tail.
+    const stopReply = await sendCmd(new Uint8Array([1, CMD.CFG, 0]), CMD.CFG, 1500, 2);
+    state.stopAcknowledged = !!stopReply && !(stopReply.cmd & CMD.ERR_FLAG);
+    await new Promise((r) => setTimeout(r, 250));
+    const finished = waitForWorker('finished');
+    worker.postMessage({ type: 'finish', device: state.device });
+    await finished;
+    state.recording = false;
+    $('butSave').disabled = !hasBuffer();
+  } catch (e) {
+    logErr('ошибка остановки измерения: ' + e.message);
+    state.stopping = false;
+    $('butStop').disabled = false;
+    return;
+  } finally {
+    if (!state.recording) {
+      state.stopping = false;
+      $('butStart').disabled = !state.port || state.hardwareStopUnconfirmed;
+      $('butStop').disabled = true;
+    }
+  }
 }
 
 // ---------------------------------------------------------------- панели
 function renderStats() {
   const s = state.stats;
   if (!s) return;
-  $('stPairs').textContent = s.pairs.toLocaleString('ru-RU');
+  if (state.source !== 'file') $('stPairs').textContent = s.pairs.toLocaleString('ru-RU');
+  const visiblePairs = state.source === 'file' ? Number($('stPairs').textContent.replace(/\D/g, '')) : s.pairs;
+  $('butSave').disabled = visiblePairs === 0;
   $('stRate').textContent = Math.round(s.pairsPerSecond).toLocaleString('ru-RU');
   $('stTime').textContent = s.elapsedSeconds.toFixed(1) + ' с';
   $('stMem').textContent = `${(s.bytesStored / 1048576).toFixed(2)} МиБ (+LOD ${(s.pyramidBytes / 1024).toFixed(0)} КиБ)`;
+  const received = state.source === 'file' ? state.sourceStats?.received ?? s.pairs : (s.receivedTotal ?? s.pairs);
+  const evicted = state.source === 'file' ? state.sourceStats?.evicted ?? 0 : (s.evicted || 0);
+  $('stReceived').textContent = `${received.toLocaleString('ru-RU')} / ${evicted.toLocaleString('ru-RU')}`;
+  $('stEvictedHint').textContent = evicted.toLocaleString('ru-RU');
   $('stBad').textContent = `${s.misaligned} / ${s.deviceErrors}`;
   const est = s.estimate;
   const counters = s.countersEnd || {};
@@ -450,11 +562,12 @@ function initChart() {
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const factor = e.deltaY < 0 ? 1.3 : 1 / 1.3;
-    worker.postMessage({ type: 'viewport', zoomAt: { x, factor, width: rect.width } });
     if (state.followLatest && factor < 1) {
       state.followLatest = false;
       $('follow').checked = false;
     }
+    worker.postMessage({ type: 'viewport', zoomAt: { x, factor, width: rect.width }, autoFit: false,
+      followLatest: state.followLatest });
     worker.postMessage({ type: 'metrics' });
   }, { passive: false });
 
@@ -469,8 +582,9 @@ function initChart() {
       state.dragging.x = e.clientX;
       state.dragging.moved += Math.abs(dx);
       if (state.dragging.moved > 3) {
-        worker.postMessage({ type: 'viewport', panByPixels: { dx, width: rect.width } });
         if (state.followLatest) { state.followLatest = false; $('follow').checked = false; }
+        worker.postMessage({ type: 'viewport', panByPixels: { dx, width: rect.width }, autoFit: false,
+          followLatest: state.followLatest });
       }
     }
     worker.postMessage({ type: 'sample', x: e.clientX - rect.left, width: rect.width });
@@ -512,37 +626,52 @@ function init() {
     speed.appendChild(o);
   }
   speed.value = '84';
+  $('retention').value = '300';
 
   $('butConnect').addEventListener('click', () => (state.port ? disconnect() : connect()));
   $('butStart').addEventListener('click', startRecording);
   $('butStop').addEventListener('click', () => stopRecording(false));
   $('butSave').addEventListener('click', () => worker.postMessage({ type: 'save-blob', device: state.device }));
   $('butDemo').addEventListener('click', () => {
-    state.demoRequested = true;
+    if (state.recording || state.starting || state.stopping) { logErr('сначала остановите измерение'); return; }
+    if (hasBuffer() && !window.confirm('Заменить текущий буфер демо-данными? Незасохранённые данные будут потеряны.')) return;
+    state.source = 'file';
     worker.postMessage({ type: 'demo', seconds: 5 });
-    log('демо-данные: 5 с при 10 000 пар/с (шум, «лестница» нагрузки, импульс DIO в одну пару)');
+    log('демо-данные: 5 с при 10 000 пар/с');
   });
   $('butClear').addEventListener('click', () => {
+    if (state.recording || state.starting || state.stopping) { logErr('сначала остановите измерение'); return; }
+    if (hasBuffer() && !window.confirm('Очистить текущий буфер RAM? Незасохранённые данные будут потеряны.')) return;
     worker.postMessage({ type: 'reset' });
     state.stats = null;
+    state.source = 'live';
+    $('stPairs').textContent = '0';
+    $('butSave').disabled = true;
     renderStats();
-    log('буфер записи очищен');
+    log('буфер RAM очищен');
   });
   $('fileOpen').addEventListener('change', (e) => {
-    if (e.target.files && e.target.files[0]) openFile(e.target.files[0]);
+    if (state.recording || state.starting || state.stopping) { logErr('сначала остановите измерение'); e.target.value = ''; return; }
+    if (e.target.files && e.target.files[0]) {
+      if (hasBuffer() && !window.confirm('Открыть файл вместо текущего буфера? Несохранённые данные будут потеряны.')) { e.target.value = ''; return; }
+      state.source = 'file';
+      openFile(e.target.files[0]);
+    }
   });
   $('butFit').addEventListener('click', () => {
-    worker.postMessage({ type: 'viewport', fit: true });
+    worker.postMessage({ type: 'viewport', fit: true, followLatest: false });
     worker.postMessage({ type: 'metrics' });
   });
   $('butZoomIn').addEventListener('click', () => {
     const { width } = canvasSize();
-    worker.postMessage({ type: 'viewport', zoomAt: { x: width / 2, factor: 2, width } });
+    worker.postMessage({ type: 'viewport', zoomAt: { x: width / 2, factor: 2, width }, autoFit: false,
+      followLatest: $('follow').checked });
     worker.postMessage({ type: 'metrics' });
   });
   $('butZoomOut').addEventListener('click', () => {
     const { width } = canvasSize();
-    worker.postMessage({ type: 'viewport', zoomAt: { x: width / 2, factor: 0.5, width } });
+    worker.postMessage({ type: 'viewport', zoomAt: { x: width / 2, factor: 0.5, width }, autoFit: false,
+      followLatest: $('follow').checked });
     worker.postMessage({ type: 'metrics' });
   });
   $('follow').addEventListener('change', () => {
@@ -563,9 +692,6 @@ function init() {
   initChart();
   setInterval(() => worker.postMessage({ type: 'poll' }), 250);
   log('готово. Подключите прибор и нажмите «Начать запись», либо откройте сохранённый файл.');
-  if (location.protocol !== 'https:' && location.hostname !== 'localhost') {
-    logErr('Web Serial требует https:// или localhost — иначе порт не откроется');
-  }
 }
 
 init();
