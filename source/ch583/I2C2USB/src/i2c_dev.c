@@ -11,6 +11,7 @@
 #include "app_usb.h"
 #include "i2c_dev.h"
 #include "crc16.h"
+#include "uart_rx.h"
 
 #define MAX_I2C_PKTCNT16 60 // (SMPS_BLK_CNT/2)
 // 24-bit mode: payload = pktcnt*3 + pktcnt/2 bytes; i2c_blk.data is uint16_t[60] = 120 bytes.
@@ -196,6 +197,7 @@ void I2CDevTimerInit(uint32_t period_us) {
 
 /* I2C Device go Sleep */
 void I2CDevSleep(void) {
+	UART0RxAnalogStopped();
 	cfg_i2c.pktcnt = 0;
 	I2CDevTimerStop();
 	if(cfg_i2c.slp[0].dev_addr) {
@@ -278,6 +280,7 @@ int I2CDevStart(void) {
 	uint32_t i;
 	uint32_t clk_khz;
 	uint32_t t_rd_us;
+	UART0RxAnalogPause();
 	i2c_dev.timer_flg = 0;
 #if USE_I2C_24BIT
 	if(i2c_dev.i2c_rd_24bit) {
@@ -296,6 +299,7 @@ int I2CDevStart(void) {
 		cfg_i2c.pktcnt = 0;
 		I2CDevTimerStop();
 		PRINT("I2C: Error pktcnt: must be even!\r\n");
+		UART0RxAnalogStopped();
 		return 0;
 	}
 	clk_khz = cfg_i2c.clk_khz & 0x7fff;
@@ -312,6 +316,7 @@ int I2CDevStart(void) {
 		cfg_i2c.pktcnt = 0;
 		I2CDevTimerStop();
 		PRINT("I2C: Error timing - step read: %i us, i2c clk: %i kHz!\r\n", t_rd_us, clk_khz);
+		UART0RxAnalogStopped();
 		return 0; // error t_us
 	}
 	I2CDevFlushBuf();
@@ -350,9 +355,14 @@ int I2CDevStart(void) {
 		  I2CDevTimerStart(); // Enable timer
 		} else {
 		  PRINT("I2C: Set read I2C addr!\r\n");
+			UART0RxAnalogStopped();
 			return 0;
 		}
 	}
+	if(cfg_i2c.pktcnt && i2c_dev.timer_flg)
+		UART0RxAnalogStarted();
+	else
+		UART0RxAnalogStopped();
 	return 1; // ok
 }
 

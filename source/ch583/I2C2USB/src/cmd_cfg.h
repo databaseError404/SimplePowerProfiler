@@ -29,9 +29,12 @@
 // 0x06
 // Protocol version / capabilities (Этап 2 плана): версия + признаки + безопасный pktcnt
 #define CMD_DEV_PVER	0x14 // Get protocol version/capabilities
-#define PROTO_VER		2    // 1 = только 0x3A и STA(8), 2 = +PVER и расширенный STA(16)
-#define PROTO_FLAG_SEQ	0x00 // резерв: 1 = поддержка 0x3B с номерами блоков (не реализовано)
-#define PROTO_MAX_PKTCNT 34  // безопасный максимум pktcnt в 24-битном режиме
+#define CMD_DEV_UART_CFG 0x15 // Configure/disarm UART0 RX (u32 LE baud)
+#define CMD_DEV_UART_RX  0x3C // UART0 RX data frame
+#define PROTO_VER		3    // UART RX protocol revision
+#define PROTO_FLAG_SEQ	0x00 // bit0: optional sequence prefix, unchanged
+#define PROTO_FLAG_UART_RX 0x02 // bit1: UART0 RX stream supported
+#define PROTO_MAX_PKTCNT 34  // Maximum pktcnt in 24-bit mode
 // I2C/SMBUS out regs
 #define CMD_DEV_I2C	0x07 // blk out regs i2c data
 // ADC cfg
@@ -98,10 +101,13 @@ typedef struct  __attribute__((packed)) _reg_rd_t{
 // Р Р°СЃС€РёСЂРµРЅРёРµ (Р­С‚Р°Рї 2): РґРѕР±Р°РІР»РµРЅС‹ СЃС‡С‘С‚С‡РёРєРё РїРµСЂРµР·Р°РїРёСЃРё РєРѕР»СЊС†Р° Рё РѕС€РёР±РѕРє I2C.
 // РЎС‚Р°СЂС‹Р№ С…РѕСЃС‚ С‡РёС‚Р°РµС‚ РїРµСЂРІС‹Рµ 8 Р±Р°Р№С‚ вЂ” РґР»РёРЅР° РєР°РґСЂР° Р·Р°РґР°РЅР° РїРѕР»РµРј size.
 typedef struct  __attribute__((packed)) _dev_sta_t{
-	uint32_t rd_cnt;    // СЃС‡РµС‚С‡РёРє РѕС‚РїСЂР°РІР»РµРЅРЅС‹С… Р±Р»РѕРєРѕРІ
-	uint32_t to_cnt;    // СЃС‡РµС‚С‡РёРє РЅРµ РїРµСЂРµРґР°РЅРЅС‹С… Р±Р»РѕРєРѕРІ (РїРµСЂРµРїРѕР»РЅРµРЅРёРµ FIFO)
-	uint32_t ring_lost; // С‡С‚РµРЅРёСЏ, РїРѕС‚РµСЂСЏРЅРЅС‹Рµ РёР·-Р·Р° РїРµСЂРµР·Р°РїРёСЃРё РєРѕР»СЊС†Р° РёР·РјРµСЂРµРЅРёР№
-	uint32_t i2c_err;   // РѕС€РёР±РєРё/С‚Р°Р№РјР°СѓС‚С‹ С‡С‚РµРЅРёСЏ I2C
+	uint32_t rd_cnt;    // offset 0: sent blocks
+	uint32_t to_cnt;    // offset 4: blocks not queued (TX FIFO full)
+	uint32_t ring_lost; // offset 8: overwritten I2C measurement ring entries
+	uint32_t i2c_err;   // offset 12: I2C read errors/timeouts
+	uint32_t uart_rx_dropped_bytes; // offset 16: software UART ring drops only
+	uint32_t uart_rx_overrun_events; // offset 20: hardware overrun events
+	uint32_t uart_rx_line_errors; // offset 24: framing/parity/break status events
 } dev_sta_t;
 
 // CMD_DEV_DBG  Debug

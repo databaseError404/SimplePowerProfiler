@@ -54,7 +54,7 @@ test('StreamParser: arbitrary fragmentation, signed I, command responses and UAR
   stream.push(7, 0x3A, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xA5);
   // STA answer: blocks written=10, dropped=2.
   stream.push(8, 0x03, 10, 0, 0, 0, 2, 0, 0, 0);
-  // UART adapter frame 0x3C.
+  // Firmware UART frame 0x3C with raw payload.
   stream.push(3, 0x3C, 0x41, 0x42, 0x43);
 
   // One-byte fragmentation must not lose or join frames.
@@ -70,6 +70,96 @@ test('StreamParser: arbitrary fragmentation, signed I, command responses and UAR
   assert.equal(statuses[0].blocksDropped, 2);
   assert.deepEqual(uart, [[0x41, 0x42, 0x43]]);
   assert.equal(frames.length >= 3, true);
+});
+
+test('UART config packet, PVER support and strict reply validation', () => {
+  const packet = C.encodeUartCfg(115200);
+  assert.deepEqual(Array.from(packet), [4, 0x15, 0x00, 0xC2, 0x01, 0x00]);
+  assert.deepEqual(Array.from(C.encodeUartCfg(0)), [4, 0x15, 0, 0, 0, 0]);
+  assert.deepEqual(Array.from(C.encodeUartCfg(300).slice(2)), [0x2C, 0x01, 0, 0]);
+  assert.deepEqual(Array.from(C.encodeUartCfg(921600).slice(2)), [0x00, 0x10, 0x0E, 0x00]);
+  assert.equal(C.validUartBaud(300), true);
+  assert.equal(C.validUartBaud(921600), true);
+  assert.equal(C.validUartBaud(0), false);
+  assert.equal(C.validUartBaud(299), false);
+  assert.equal(C.validUartBaud(115200.5), false);
+  assert.throws(() => C.encodeUartCfg(299), RangeError);
+  assert.throws(() => C.encodeUartCfg(921601), RangeError);
+  assert.throws(() => C.encodeUartCfg(115200.5), RangeError);
+
+  assert.equal(C.hasUartCapability(Uint8Array.of(3, 0, 0, 0)), false);
+  assert.equal(C.hasUartCapability(Uint8Array.of(2, 0x02, 0, 0)), false);
+  assert.equal(C.hasUartCapability(Uint8Array.of(3, 0x02, 0, 0)), true);
+  assert.equal(C.hasUartCapability(Uint8Array.of(4, 0x02, 0, 0, 0)), true);
+  assert.equal(C.hasUartCapability(Uint8Array.of(3, 0x02, 0)), false);
+  assert.equal(C.hasUartCapability(null), false);
+  const pverErrors = [];
+  const oldParser = new C.StreamParser({ onFrame: (cmd, payload) => pverErrors.push([cmd, payload.length]) });
+  oldParser.push(Uint8Array.of(0, 0x94));
+  assert.deepEqual(pverErrors, [[0x94, 0]]);
+  assert.equal(oldParser.deviceErrors, 0);
+
+  const echoed = Uint8Array.of(0x00, 0xC2, 0x01, 0x00);
+  assert.deepEqual(C.checkUartCfgReply({ cmd: 0x15, payload: echoed }, 115200), { ok: true, baud: 115200 });
+  assert.equal(C.checkUartCfgReply({ cmd: 0x95, payload: new Uint8Array() }, 115200).ok, false);
+  assert.equal(C.checkUartCfgReply({ cmd: 0x15, payload: echoed.subarray(1) }, 115200).ok, false);
+  assert.equal(C.checkUartCfgReply({ cmd: 0x15, payload: Uint8Array.of(1, 0, 0, 0) }, 115200).ok, false);
+  assert.equal(C.checkUartCfgReply(null, 115200).ok, false);
+});
+
+test('STA compatibility: 8/16-byte legacy and 28-byte UART counters', () => {
+  const old8 = C.decodeStatus(Uint8Array.from({ length: 8 }, (_, i) => i + 1));
+  assert.equal(old8.blocksWritten, 0x04030201);
+  assert.equal(old8.blocksDropped, 0x08070605);
+  assert.equal(old8.readsLostRing, null);
+  assert.equal(old8.uartSwDroppedBytes, null);
+  assert.equal(old8.uartHwOverruns, null);
+  assert.equal(old8.uartLineErrors, null);
+
+  const old16Payload = new Uint8Array(16);
+  const old16View = new DataView(old16Payload.buffer);
+  old16View.setUint32(0, 11, true);
+  old16View.setUint32(4, 12, true);
+  old16View.setUint32(8, 13, true);
+  old16View.setUint32(12, 14, true);
+  const old16 = C.decodeStatus(old16Payload);
+  assert.equal(old16.i2cErrors, 14);
+  assert.equal(old16.uartSwDroppedBytes, null);
+  assert.equal(old16.uartHwOverruns, null);
+  assert.equal(old16.uartLineErrors, null);
+
+  const currentPayload = new Uint8Array(28);
+  const currentView = new DataView(currentPayload.buffer);
+  currentView.setUint32(16, 21, true);
+  currentView.setUint32(20, 22, true);
+  currentView.setUint32(24, 23, true);
+  const current = C.decodeStatus(currentPayload);
+  assert.equal(current.uartSwDroppedBytes, 21);
+  assert.equal(current.uartHwOverruns, 22);
+  assert.equal(current.uartLineErrors, 23);
+});
+
+test('StreamParser: mixed 0x3A samples and raw 0x3C UART payload', () => {
+  const pairs = [];
+  const uart = [];
+  const parser = new C.StreamParser({
+    onPair: (u, i, dio) => pairs.push([u, i, dio]),
+    onUart: (bytes) => uart.push(Array.from(bytes)),
+  });
+  const mixed = Uint8Array.of(
+    7, 0x3A, 0x34, 0x12, 0x00, 0xFF, 0xFF, 0xFF, 0xA5,
+    4, 0x3C, 0xE2, 0x82, 0xAC, 0x00,
+  );
+  parser.push(mixed);
+  assert.deepEqual(pairs, [[0x1234, -1, 0xA5]]);
+  assert.deepEqual(uart, [[0xE2, 0x82, 0xAC, 0x00]]);
+});
+
+test('UTF-8 stream decoder carries a code point across UART packet boundaries', () => {
+  const decoder = C.createUtf8StreamDecoder();
+  assert.equal(decoder.decode(Uint8Array.of(0xE2)), '');
+  assert.equal(decoder.decode(Uint8Array.of(0x82, 0xAC)), '€');
+  assert.equal(decoder.flush(), '');
 });
 
 test('RingStore: 7-byte wrap keeps samples and exact metrics', () => {

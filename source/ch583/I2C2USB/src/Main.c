@@ -6,6 +6,7 @@
 #include "app_drv_fifo.h"
 #include "app_usb.h"
 #include "i2c_dev.h"
+#include "uart_rx.h"
 
 #define STATUS_LED_PIN                  GPIO_Pin_8
 #define STATUS_LED_TOGGLE_PERIOD_TICKS  (FREQ_SYS / 2U)
@@ -63,12 +64,28 @@ int USBSendData(void)
             R8_UEP1_CTRL = (R8_UEP1_CTRL & (~MASK_UEP_T_RES)) | UEP_T_RES_ACK;
             PFIC_EnableIRQ(USB_IRQn);
         }
-    } else if(old_send_len == MAX_TX_PACKET_SIZE) {
-      old_send_len = 0;
-      R8_UEP1_T_LEN = 0;
-      PFIC_DisableIRQ(USB_IRQn);
-      R8_UEP1_CTRL = (R8_UEP1_CTRL & (~MASK_UEP_T_RES)) | UEP_T_RES_ACK;
-      PFIC_EnableIRQ(USB_IRQn);
+    } else {
+      /* The shared FIFO is empty, so a UART frame cannot split another frame. */
+      len = app_cmd_len ? 0 : UART0RxReadFrame(&EP1_Databuf[MAX_PACKET_SIZE], MAX_TX_PACKET_SIZE);
+      if(len) {
+        PFIC_DisableIRQ(USB_IRQn);
+        if(UART0RxHostCanSend()) {
+          old_send_len = len;
+          R8_UEP1_T_LEN = (UINT8)len;
+          R8_UEP1_CTRL = (R8_UEP1_CTRL & (~MASK_UEP_T_RES)) | UEP_T_RES_ACK;
+        } else {
+          /* A session reset raced the copy; leave EP1 NAK and discard pending RX. */
+          R8_UEP1_T_LEN = 0;
+        }
+        PFIC_EnableIRQ(USB_IRQn);
+      } else if(old_send_len == MAX_TX_PACKET_SIZE) {
+        /* Terminate a full USB transfer only when neither source has data ready. */
+        old_send_len = 0;
+        R8_UEP1_T_LEN = 0;
+        PFIC_DisableIRQ(USB_IRQn);
+        R8_UEP1_CTRL = (R8_UEP1_CTRL & (~MASK_UEP_T_RES)) | UEP_T_RES_ACK;
+        PFIC_EnableIRQ(USB_IRQn);
+      }
     }
     return 0;
 }
@@ -94,6 +111,7 @@ void Main_Circulation(void)
 {
   while(1)
   {
+    UART0RxTask();
     if(app_cmd_len) {
       if(app_cmd_len > 1) {
         int len = cmd_decode(&send_pkt, (blk_rx_pkt_t *)app_cmd_buf, app_cmd_len);
@@ -140,6 +158,7 @@ int main()
 #else
   while(1)
   {
+    UART0RxTask();
     if(app_cmd_len) {
       if(app_cmd_len > 1) {
 #if  DEBUG_USB

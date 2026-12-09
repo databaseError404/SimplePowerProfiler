@@ -6,6 +6,7 @@
  */
 #include "common.h"
 #include "i2c_dev.h"
+#include "uart_rx.h"
 
 #define INT_DEV_ID  0x1024  // DevID = 0x1024
 #define INT_DEV_VER 0x0007  // Ver 1.2.3.4 = 0x1234
@@ -122,8 +123,12 @@ int ina228_stop(void) {
 unsigned int cmd_decode(blk_tx_pkt_t * pbufo, blk_rx_pkt_t * pbufi, unsigned int rxlen) {
 	unsigned int txlen = 0;
 	uint32_t tmp;
+	uint32_t uart_rx_dropped;
+	uint32_t uart_rx_overruns;
+	uint32_t uart_rx_line_errors;
 //	if (rxlen >= sizeof(blk_head_t)) {
-	if (rxlen >= pbufi->head.size + sizeof(blk_head_t)) {
+	if (rxlen >= pbufi->head.size + sizeof(blk_head_t)
+			|| (rxlen >= sizeof(blk_head_t) && pbufi->head.cmd == CMD_DEV_UART_CFG)) {
 			pbufo->head.cmd = pbufi->head.cmd;
 			switch (pbufi->head.cmd) {
 			case CMD_DEV_VER: // Get Ver
@@ -131,12 +136,41 @@ unsigned int cmd_decode(blk_tx_pkt_t * pbufo, blk_rx_pkt_t * pbufi, unsigned int
 				pbufo->data.ui[1] = INT_DEV_VER; // Ver 1.2.3.4 = 0x1234
 				txlen = sizeof(uint16_t) + sizeof(uint16_t) + sizeof(blk_head_t);
 				break;
-			case CMD_DEV_PVER: // Get protocol version/capabilities (Этап 2)
+			case CMD_DEV_PVER: // Get protocol version/capabilities
 				// [0] версия протокола, [1] признаки, [2] безопасный pktcnt, [3] байт на пару 0x3A
 				pbufo->data.uc[0] = PROTO_VER;
-				pbufo->data.uc[1] = PROTO_FLAG_SEQ;
+				pbufo->data.uc[1] = PROTO_FLAG_SEQ | PROTO_FLAG_UART_RX;
 				pbufo->data.uc[2] = PROTO_MAX_PKTCNT;
 				pbufo->data.uc[3] = 7;
+				txlen = 4 + sizeof(blk_head_t);
+				break;
+			case CMD_DEV_UART_CFG:
+				if(rxlen != (unsigned int)(pbufi->head.size + sizeof(blk_head_t))) {
+					pbufo->head.cmd |= CMD_ERR_FLG;
+					txlen = sizeof(blk_head_t);
+					break;
+				}
+				if(pbufi->head.size == 0) {
+					tmp = UART0RxGetArmedBaud();
+				} else if(pbufi->head.size == 4) {
+					tmp = (uint32_t)pbufi->data.uc[0]
+						| ((uint32_t)pbufi->data.uc[1] << 8)
+						| ((uint32_t)pbufi->data.uc[2] << 16)
+						| ((uint32_t)pbufi->data.uc[3] << 24);
+					if(!UART0RxSetBaud(tmp)) {
+						pbufo->head.cmd |= CMD_ERR_FLG;
+						txlen = sizeof(blk_head_t);
+						break;
+					}
+				} else {
+					pbufo->head.cmd |= CMD_ERR_FLG;
+					txlen = sizeof(blk_head_t);
+					break;
+				}
+				pbufo->data.uc[0] = (uint8_t)tmp;
+				pbufo->data.uc[1] = (uint8_t)(tmp >> 8);
+				pbufo->data.uc[2] = (uint8_t)(tmp >> 16);
+				pbufo->data.uc[3] = (uint8_t)(tmp >> 24);
 				txlen = 4 + sizeof(blk_head_t);
 				break;
 #if (USE_I2C_DEV)
@@ -282,6 +316,10 @@ unsigned int cmd_decode(blk_tx_pkt_t * pbufo, blk_rx_pkt_t * pbufi, unsigned int
         // Расширение Этапа 2: потеря перезаписи кольца и ошибки I2C (раньше не считались вовсе)
         pbufo->data.sta.ring_lost = status.ring_lost_cnt;
         pbufo->data.sta.i2c_err = status.i2c_err_cnt;
+        UART0RxGetCounters(&uart_rx_dropped, &uart_rx_overruns, &uart_rx_line_errors);
+        pbufo->data.sta.uart_rx_dropped_bytes = uart_rx_dropped;
+        pbufo->data.sta.uart_rx_overrun_events = uart_rx_overruns;
+        pbufo->data.sta.uart_rx_line_errors = uart_rx_line_errors;
 				txlen = sizeof(blk_head_t) + sizeof(dev_sta_t);
 				break;
 

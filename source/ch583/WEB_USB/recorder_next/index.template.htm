@@ -357,7 +357,7 @@
     </div>
     <pre id="uartSelected" hidden tabindex="0" aria-label="Выбранный пакет UART"></pre>
     <div id="uartList" role="region" aria-label="Пакеты UART"><div id="uartSpacer"></div></div>
-    <p class="uart-note">Привязка времени UART к аналоговому отсчёту приблизительная.</p>
+    <p class="uart-note" id="uartNote">Привязка времени UART к аналоговому отсчёту приблизительная.</p>
   </aside>
 </main>
 
@@ -381,16 +381,12 @@
         <option value="163.84">±163,84 мВ</option>
         <option value="40.96">±40,96 мВ · высокое разрешение, ×4</option>
       </select></div>
-      <div class="setting"><label for="uartCmd">UART cmd <span class="mono">0x</span></label><input id="uartCmd" class="mono" type="text" value="3C" maxlength="2" aria-label="UART cmd, шестнадцатеричное значение"></div>
-      <div class="setting"><label for="uartFormat">Формат UART-пакета</label><select id="uartFormat">
-        <option value="raw">payload = байты UART</option>
-        <option value="u16seq+raw">u16 seq + байты</option>
-        <option value="u32seq+raw">u32 seq + байты</option>
-        <option value="u32abs+raw">u32 abs sample + байты</option>
-      </select></div>
+      <div class="setting"><label for="uartBaud">Скорость UART, бод</label><input id="uartBaud" type="number" value="115200" min="300" max="921600" step="1"></div>
+      <div class="setting hint">PB4 RX · 8N1</div>
     </div>
     <div class="dialog-hints">
-      <p class="hint">UART: 0x3C — adapter ID, не подтверждённый протокол прошивки. Переключение формата не меняет хранилище.</p>
+      <div class="hint" id="uartCapability" role="status">Возможность UART будет проверена по PVER после подключения.</div>
+      <p class="hint">Задайте скорость передатчика. Скорость USB-порта от этого не меняется.</p>
       <div class="hint" id="storageEstimate"></div>
       <div class="hint" id="calInfo"></div>
       <div class="hint" id="storageInfo"></div>
@@ -425,7 +421,9 @@
       <div class="stat"><span>Ошибки кадров / устройства</span><b id="stBad">0 / 0</b></div>
       <div class="stat"><span>Оценка пропусков / кольцо</span><b id="stLoss">—</b></div>
       <div class="stat"><span>DIO сейчас</span><b id="stDio">—</b></div>
-      <div class="stat"><span>UART пакетов / потеряно</span><b id="stUart">0 / 0</b></div>
+      <div class="stat"><span>Веб-журнал UART: пакеты / вытеснено</span><b id="stUart">0 / 0</b></div>
+      <div class="stat"><span>Кольцо UART прибора: потеряно байт</span><b id="stUartSw">—</b></div>
+      <div class="stat"><span>UART: события переполнения FIFO / ошибки линии</span><b id="stUartHw">—</b></div>
       <div class="stat"><span>Кадр CPU</span><b id="stFrame">—</b></div>
       <div class="stat"><span>Окно</span><b id="stWindow">—</b></div>
       <div class="stat"><span>Режим</span><b id="stView">—</b></div>

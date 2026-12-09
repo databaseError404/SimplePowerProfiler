@@ -1,8 +1,7 @@
 # BUILD_NOTES.md — сборка CH582F firmware `I2C2USB`: тулчейн, пути, грабли
 
-Файл для агентов и людей, которые будут собирать прошивку в этом окружении.
-Написан по фактической сессии Этапа 1 (Windows 11): проверено, что сборка воспроизводит
-отслеживаемые `source/ch583/I2C2USB/obj/I2C2USB.bin` побайтово.
+Инструкция по сборке и прошивке CH582F на Windows 11. Исторический отчёт Этапа 1 описывает побайтовое
+воспроизведение baseline. Актуальные образы с UART и их хеши приведены в [описании Этапа 5](stage5-uart-protocol.md#сборка-и-проверка).
 
 Связанные файлы: [PLAN.md](../PLAN.md) (этапы), [docs/stage1-baseline.md](stage1-baseline.md) (результаты
 Этапа 1: размеры, хеши, измерения), [docs/IMPORT_NOTES.md](IMPORT_NOTES.md) (что и откуда импортировано).
@@ -13,14 +12,15 @@
 
 ```bash
 # Git Bash из корня репозитория
-bash tools/stage1/build_baseline.sh
-# результат: build/stage1/build.log
-#            build/stage1/I2C2USB/obj/I2C2USB.{elf,bin,hex,map,lst}
+BUILD_ROOT=build/stage5 bash tools/stage1/build_baseline.sh
+# результат: build/stage5/build.log
+#            build/stage5/I2C2USB/obj/I2C2USB.{elf,bin,hex,map,lst}
 ```
 
 Скрипт сам находит тулчейн и make по путям из раздела 2 (переопределяются переменными `MR_ROOT`,
-`GCC_FLAVOR=gcc8|gcc12|gcc15`, `BUILD_ROOT`, `NO_CLEAN=1`). Сборка идёт **out-of-tree** в `build/stage1/`
-(`/build/` в `.gitignore`), исходники и отслеживаемые `obj/I2C2USB.{bin,hex}` не перезаписываются.
+`GCC_FLAVOR=gcc8|gcc12|gcc15`, `BUILD_ROOT`, `NO_CLEAN=1`). Сборка идёт **out-of-tree** в `BUILD_ROOT`
+(без переменной — `build/stage1/`), исходники и отслеживаемые `obj/I2C2USB.{bin,hex}` не перезаписываются.
+MounRiver Studio 2, напротив, при сборке конфигурации `obj` создаёт образы непосредственно в `source/ch583/I2C2USB/obj/`.
 
 ---
 
@@ -67,7 +67,7 @@ find "/c/MounRiver" -iname "make.exe" # ...\others\Build_Tools\Make\bin\make.exe
 
 Единицы компиляции (ровно этот список, не все файлы в каталогах):
 
-* `src/`: `Main.c`, `app_drv_fifo.c`, `app_usb.c`, `cmd_decode.c`, `crc16.c`, `i2c_dev.c`, `i2cbus.c`, `utils.c`;
+* `src/`: `Main.c`, `app_drv_fifo.c`, `app_usb.c`, `cmd_decode.c`, `crc16.c`, `i2c_dev.c`, `i2cbus.c`, `uart_rx.c`, `utils.c`;
 * `StdPeriphDriver/`: `CH58x_adc.c`, `CH58x_clk.c`, `CH58x_flash.c`, `CH58x_gpio.c`, `CH58x_pwr.c`,
   `CH58x_sys.c`, `CH58x_timer0.c`, `CH58x_uart0.c`, `CH58x_uart1.c`;
 * `RVMSIS/core_riscv.c`, `Startup/startup_CH583.S`.
@@ -106,10 +106,10 @@ MRS генерирует makefile-файлы **в `obj/`** (`makefile`, `objects
    (`/d/...`) попадут в компилятор как есть.
 4. **Подстановка обратных слэшей в `sed`** — в RHS `\2` трактуется как обратная ссылка; при подстановке
    путей с `\` их надо экранировать (`build_baseline.sh`: `PROJ_WIN_BACK_SED`).
-5. **Не собирать в `obj/` проекта** — там лежат отслеживаемые `I2C2USB.bin/.hex`, сборка их перезапишет
-   (появится diff в git). Сборка идёт в `build/stage1/`.
-6. **`.hex` пишется с CRLF, в репозитории LF** — при сверке хешей нормализовать переводы строк,
-   иначе `.hex` «не совпадёт», хотя содержимое идентично (`.bin` совпадает побайтово).
+5. **Сборка в `obj/` проекта обновляет отслеживаемые `I2C2USB.bin/.hex`.** Для проверочной сборки без изменения
+   образов используйте `BUILD_ROOT=build/stage5` и скрипт из раздела 1.
+6. **`.hex` пишется с CRLF, в репозитории LF.** При сравнении нормализуйте окончания строк; совпадение
+   записей Intel HEX не требует совпадения хеша текстового файла с CRLF.
 7. **`-DDEBUG=1` в сборке** — включает UART1 на PA8/PA9 (`DebugInit()`), блокирующий `printf`
    в `_write()` и мигание LED на PA8. Это влияет на карту пинов (см. `docs/stage1-baseline.md`, раздел 2).
 8. **GCC12/15 не проверены на этой прошивке** — скрипт умеет подменить префикс (`GCC_FLAVOR=gcc12|gcc15`),
@@ -136,46 +136,48 @@ sha256sum build/stage1/I2C2USB/obj/I2C2USB.{elf,bin,hex}
 Если нужны точные команды — смотреть `tools/stage1/makefiles/*-subdir.mk.tmpl` или прогнать
 `make -n all` в `build/stage1/I2C2USB/obj/` (dry-run).
 
-Эталон Этапа 1 (GCC 8.2.0, конфигурация `obj`): Flash 15 368 Б (3.35 %), RAM 10 064 Б (30.71 %);
-`I2C2USB.bin` = `808f11ed628c780083f1459de175eded4907280e37984ba114e3ce43cd9a728a`
-(совпадает с `source/ch583/I2C2USB/obj/I2C2USB.bin`). Если хеш `.bin` отличается — сравнить флаги
-и версию тулчейна, затем посмотреть `I2C2USB.map`/`I2C2USB.lst` в `build/stage1/I2C2USB/obj/`.
+Исторический baseline Этапа 1 (GCC 8.2.0, конфигурация `obj`): Flash 15 368 Б, RAM 10 064 Б;
+`I2C2USB.bin` = `808f11ed628c780083f1459de175eded4907280e37984ba114e3ce43cd9a728a`.
+Текущие `obj/I2C2USB.bin/.hex` содержат UART RX и имеют [другие хеши](stage5-uart-protocol.md#сборка-и-проверка).
 
 ---
 
 ## 7. Прошивка прибора (CH582F)
 
-```bash
-bash tools/stage1/flash_baseline.sh --check   # проверить WCH-Link и диапазон образа
-bash tools/stage1/flash_baseline.sh --yes     # прошить build/stage1/I2C2USB/obj/I2C2USB.hex
-# без --yes скрипт ничего не прошивает; лог — build/stage1/flash.log
+Готовый образ с UART — [I2C2USB.hex](../source/ch583/I2C2USB/obj/I2C2USB.hex). После пересборки в MounRiver Studio 2
+используйте свежий `.hex` оттуда же. У скриптовой сборки файл лежит в `<BUILD_ROOT>/I2C2USB/obj/`.
+
+### Через USB-C без программатора
+
+1. Закройте COM-порт в Recorder Next и отсоедините USB. Зажмите **BOOT/B22**, подключите USB, затем отпустите кнопку.
+2. В WCHISPTool выберите **Chip Serie: CH58x**, **Chip Model: CH582**, **Dnld Port: USB** и нажмите **Search**.
+3. В **Object File1** укажите `I2C2USB.hex` и отметьте эту строку. Не включайте **Clear DataFlash** и не меняйте параметры защиты.
+4. Нажмите **Download**. После **Succeed!** переподключите плату без BOOT, затем выберите её COM в Recorder Next.
+
+Программа в поставке MounRiver Studio 2:
+
+```text
+C:\MounRiver\MounRiver_Studio2\resources\app\resources\win32\components\WCH\Others\WCHISPTool\default\WCHISPTool_CH57x-59x\WCHISPTool_CH57x-59x.exe
 ```
 
-Инструменты и пути:
+Если **Search** не видит плату, повторите вход с BOOT и проверьте USB-кабель на передачу данных.
 
-| Что | Путь |
-|---|---|
-| OpenOCD 0.11.0 | `C:\MounRiver\MounRiver_Studio2\resources\app\resources\win32\components\WCH\OpenOCD\OpenOCD\bin\openocd.exe` |
-| Конфиг | тот же каталог, `wch-riscv.cfg` (`adapter driver wlinke`, `transport select sdi`, speed 6000) |
-| Драйверы Link | `…\win32\others\LinkDrv\WCHLink` (+ `WCHLinkSER`, `ISP`) |
-| Альтернативы | кнопка Download в MounRiver Studio 2 (GUI) или `…\Others\WCHISPTool\default\WCHISPTool_CH57x-59x.exe` (USB-ISP, требует зажать BOOT при подключении USB) |
+### Через WCH-LinkE
 
-Подключение WCH-LinkE к плате: **TIO = PB14, TCK = PB15, 3V3, GND**. В текущей прошивке PB14/PB15
-не заняты (DIO — это PA4/PA5/PA10…PA15), конфликтов нет. WCH-Link виден в системе как
-`VID_1A86&PID_801x` — по этому признаку скрипт проверяет наличие программатора.
+Подключение по SDI: **TIO = PB14, TCK = PB15, 3V3, GND**. PB14/PB15 не используются DIO или UART.
+WCH-Link распознаётся скриптом по `VID_1A86&PID_801x`. В Git Bash из корня проекта:
 
-Что полезно помнить:
+```bash
+hex="$PWD/source/ch583/I2C2USB/obj/I2C2USB.hex"
+bash tools/stage1/flash_baseline.sh --check --file "$hex"
+bash tools/stage1/flash_baseline.sh --yes --file "$hex"
+# Без --yes прошивки нет. По умолчанию лог в build/stage1/flash.log.
+```
 
-* образ baseline занимает `0x000000…0x003C08` (15 368 Б); `.bin` = `808f11ed…` — тот же файл, что
-  отслеживается в `source/ch583/I2C2USB/obj/I2C2USB.bin`;
-* полное стирание чипа при прошивке может снести конфигурацию I2C, сохранённую в эмулированном EEPROM —
-  это безопасно: прошивка возьмёт значения по умолчанию, а рабочую конфигурацию всё равно задаёт
-  страница/скрипт при каждом подключении;
-* номер COM-порта после прошивки не меняется (серийный номер CDC берётся из MAC чипа);
-* аппаратная сверка хеша записанного образа не делалась (WCH-Link был не подключён при проверке).
-  Если Link есть, можно сравнить: `openocd -f wch-riscv.cfg -c "dump_image read.bin 0x0 0x3C08" -c "exit"`
-  и `sha256sum read.bin` (должен совпасть с `.bin` сборки);
-* прошивать прибор без разрешения пользователя нельзя — фиксировать в отчёте, что именно было прошито.
+OpenOCD 0.11.0 и `wch-riscv.cfg` находятся в `…\win32\components\WCH\OpenOCD\OpenOCD\bin`,
+драйвер — в `…\win32\others\LinkDrv\WCHLink`. Для сверки считанного образа используйте размер и хеш `.bin`
+именно выбранной сборки, не baseline. Полное стирание может сбросить сохранённую конфигурацию I2C.
+Прошивать прибор без разрешения пользователя нельзя.
 
 ---
 

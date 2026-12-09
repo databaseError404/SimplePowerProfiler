@@ -17,10 +17,11 @@ const CMD = C.CMD;
 let store = null;
 let uart = new C.UartLog(16 * 1024 * 1024, 100000);
 let parser = null;
-let cfg = { timeUs: 84, clkKhz: 1300, pktcnt: 20, shuntOhm: 0.33, shuntRangeMv: 163.84, uartCmd: 0x3C, uartFormat: 'raw' };
+let cfg = { timeUs: 84, clkKhz: 1300, pktcnt: 20, shuntOhm: 0.33, shuntRangeMv: 163.84, uartBaud: null };
 let calib = C.defaultCalibration();
 let recording = false;
 let acceptPairs = false;
+let uartArmed = false;
 let startedAt = 0;
 let stoppedAt = 0;
 let lastDio = null;
@@ -101,7 +102,7 @@ function noteSeq(seq) {
 
 function configureParser() {
   parser = new C.StreamParser({
-    uartCommands: [Number(cfg.uartCmd) || CMD.UART],
+    uartCommands: [CMD.UART],
     onPair(u, i, dio) {
       if (!acceptPairs) return;
       const abs = store.totalReceived;
@@ -109,8 +110,8 @@ function configureParser() {
       latestAbs = abs;
       lastDio = dio;
     },
-    onUart(payload, cmd) {
-      receiveUart(payload, cmd);
+    onUart(payload) {
+      if (acceptPairs && uartArmed && C.validUartBaud(cfg.uartBaud)) receiveUart(payload);
     },
     onSeq: noteSeq,
     onStatus(counters) {
@@ -144,6 +145,7 @@ function resetStore(capacity) {
   const safe = Math.max(64, Math.floor(capacity || 1));
   store = new C.RingStore(safe);
   acceptPairs = false;
+  uartArmed = false;
   recording = false;
   startedAt = 0;
   stoppedAt = 0;
@@ -167,31 +169,13 @@ function addEvent(type, data) {
   post({ type: 'event', eventType: type, data, t: C.now() - startedAt });
 }
 
-function receiveUart(payload, cmd) {
-  // Current firmware has no UART data command yet. The default adapter treats
-  // the complete payload as bytes, so the web side is useful as soon as a
-  // firmware ID is agreed; an indexed format can be selected without changing
-  // either the ring or renderer.
-  let abs = latestAbs;
-  let data = payload;
-  let flags = 0;
-  const format = cfg.uartFormat || 'raw';
-  if (format === 'u16seq+raw' && payload.length >= 2) {
-    const seq = payload[0] | (payload[1] << 8);
-    noteSeq(seq);
-    data = payload.subarray(2);
-  } else if (format === 'u32abs+raw' && payload.length >= 4) {
-    abs = (payload[0] | (payload[1] << 8) | (payload[2] << 16) | (payload[3] << 24)) >>> 0;
-    data = payload.subarray(4);
-  } else if (format === 'u32seq+raw' && payload.length >= 4) {
-    const seq = (payload[0] | (payload[1] << 8) | (payload[2] << 16) | (payload[3] << 24)) >>> 0;
-    noteSeq(seq & 0xFFFF);
-    data = payload.subarray(4);
-  }
-  if (abs < 0) abs = 0;
+function receiveUart(payload) {
+  // Firmware 0x3C payload is an unmodified byte stream; associate it with the
+  // latest parsed analog pair (the timestamp is approximate).
+  const abs = Math.max(0, latestAbs);
   const t = abs / pps();
-  uart.append(abs, t, data, flags);
-  pendingUart.push({ abs, t, data: new Uint8Array(data), flags });
+  uart.append(abs, t, payload, 0);
+  pendingUart.push({ abs, t, data: new Uint8Array(payload), flags: 0 });
 }
 
 function queueRecentUart(limit = 500) {
@@ -962,6 +946,7 @@ function saveCombined() {
       pairs_per_s: pps(),
       pairs_per_block: Math.floor(cfg.pktcnt / 2),
       group_bytes: 7,
+      ...(C.validUartBaud(cfg.uartBaud) ? { uart_baud: cfg.uartBaud } : {}),
     },
     calib,
     counts: { pairs: store.length, received: store.totalReceived, evicted: store.evicted },
@@ -1010,6 +995,7 @@ async function openCombined(buffer) {
     clkKhz: header.cfg?.clk_khz || cfg.clkKhz,
     pktcnt: header.cfg?.pktcnt || cfg.pktcnt,
     shuntRangeMv: header.cfg?.shunt_range_mv || header.calib?.shunt_range_mv || 163.84,
+    uartBaud: C.validUartBaud(header.cfg?.uart_baud) ? header.cfg.uart_baud : null,
     pairsPerSecond: header.cfg?.pairs_per_s || null,
   };
   calib = header.calib || calib;
@@ -1071,21 +1057,23 @@ function exportUart(kind) {
     rows.push(',\n  "pairs_per_s": ' + pps());
     rows.push(',\n  "packets": [\n');
   }
-  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const decoder = C.createUtf8StreamDecoder();
   for (let logical = 0; logical < uart.count; logical++) {
     const idx = uart.metaIndex(logical);
     const bytes = uart.read(logical, true);
+    let text = decoder.decode(bytes);
+    if (logical + 1 === uart.count) text += decoder.flush();
     const abs = uart.abs[idx];
     const t = uart.time[idx];
     if (kind === 'csv') {
       rows.push(logical + ',' + abs + ',' + t.toFixed(9) + ',' + bytes.length + ',"'
-        + C.bytesToHex(bytes) + '","' + decoder.decode(bytes).replace(/"/g, '""') + '"\n');
+        + C.bytesToHex(bytes) + '","' + text.replace(/"/g, '""') + '"\n');
     } else {
       let hex = '';
       for (let k = 0; k < bytes.length; k++) hex += bytes[k].toString(16).padStart(2, '0');
       rows.push('    {"logical":' + logical + ',"abs":' + abs + ',"t":' + t
         + ',"len":' + bytes.length + ',"hex":"' + hex + '","text":'
-        + JSON.stringify(decoder.decode(bytes)) + '}' + (logical + 1 < uart.count ? ',' : '') + '\n');
+        + JSON.stringify(text) + '}' + (logical + 1 < uart.count ? ',' : '') + '\n');
     }
   }
   if (kind === 'json') rows.push('  ]\n}\n');
@@ -1109,6 +1097,7 @@ function openPprec(buffer) {
   cfg = { ...cfg, timeUs: header.cfg?.time_us || cfg.timeUs, clkKhz: header.cfg?.clk_khz || cfg.clkKhz,
     pktcnt: header.cfg?.pktcnt || cfg.pktcnt,
     shuntRangeMv: header.cfg?.shunt_range_mv || header.calib?.shunt_range_mv || 163.84,
+    uartBaud: null,
     pairsPerSecond: filePps };
   calib = header.calib || calib;
 
@@ -1145,7 +1134,7 @@ async function runDemo(seconds, rate) {
   // pulses, a 1 Hz square wave and UART text packets. Runs in chunks so the
   // worker can report progress and the UI stays responsive.
   const total = Math.max(1, Math.round(seconds * rate));
-  cfg = { ...cfg, timeUs: 50, clkKhz: 1500, pktcnt: 20, pairsPerSecond: rate };
+  cfg = { ...cfg, timeUs: 50, clkKhz: 1500, pktcnt: 20, uartBaud: null, pairsPerSecond: rate };
   resetStore(total + 2 * C.BASE);
   recording = false;
   acceptPairs = false;
@@ -1262,6 +1251,10 @@ self.onmessage = (ev) => {
         latestAbs = store.totalReceived - 1;
         break;
       }
+      case 'uart-configured': {
+        uartArmed = acceptPairs && C.validUartBaud(cfg.uartBaud);
+        break;
+      }
       case 'bytes': {
         if (!store) break;
         const bytes = new Uint8Array(m.buffer);
@@ -1278,6 +1271,7 @@ self.onmessage = (ev) => {
       case 'finish': {
         recording = false;
         acceptPairs = false;
+        uartArmed = false;
         stoppedAt = C.now();
         flushUart(true);
         clampViewport();
@@ -1303,12 +1297,10 @@ self.onmessage = (ev) => {
         break;
       }
       case 'set-config': {
-        const oldUart = cfg.uartCmd + '/' + cfg.uartFormat;
         cfg = { ...cfg, ...m.cfg };
         cfg.pairsPerSecond = m.cfg.pairsPerSecond > 0 ? m.cfg.pairsPerSecond : null;
         if (m.calib) calib = m.calib;
         if (m.capacity && (!store || m.capacity !== store.capacity)) resetStore(m.capacity);
-        else if (oldUart !== cfg.uartCmd + '/' + cfg.uartFormat) configureParser();
         break;
       }
       case 'viewport': {

@@ -17,8 +17,6 @@
 //#define USE_ADC_DEV   0 // TODO
 
 #define USE_I2C_24BIT 1
-// no implementation
-#define USE_UART_DEV  0
 #define USE_DAC_DEV   0
 #define DAC_DMA_ENABLE  0
 #define TESTS_DAC_STEP_ADC  0

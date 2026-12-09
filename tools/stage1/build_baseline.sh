@@ -27,6 +27,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 PROJ_SRC="$REPO_ROOT/source/ch583/I2C2USB"
 BUILD_ROOT="${BUILD_ROOT:-$REPO_ROOT/build/stage1}"
+case "$BUILD_ROOT" in
+  /*|[A-Za-z]:/*|[A-Za-z]:\\*) ;;
+  *) BUILD_ROOT="$PWD/$BUILD_ROOT" ;;
+esac
 MR_ROOT="${MR_ROOT:-/c/MounRiver/MounRiver_Studio2}"
 GCC_FLAVOR="${GCC_FLAVOR:-gcc8}"
 

@@ -12,7 +12,8 @@ C_SRCS += \
 ../src/crc16.c \
 ../src/i2c_dev.c \
 ../src/i2cbus.c \
-../src/utils.c 
+../src/utils.c \
+../src/uart_rx.c
 
 C_DEPS += \
 ./src/Main.d \
@@ -22,7 +23,8 @@ C_DEPS += \
 ./src/crc16.d \
 ./src/i2c_dev.d \
 ./src/i2cbus.d \
-./src/utils.d 
+./src/utils.d \
+./src/uart_rx.d
 
 OBJS += \
 ./src/Main.o \
@@ -32,7 +34,8 @@ OBJS += \
 ./src/crc16.o \
 ./src/i2c_dev.o \
 ./src/i2cbus.o \
-./src/utils.o 
+./src/utils.o \
+./src/uart_rx.o
 
 DIR_OBJS += \
 ./src/*.o \

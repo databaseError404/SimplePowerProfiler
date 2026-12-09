@@ -357,7 +357,7 @@
     </div>
     <pre id="uartSelected" hidden tabindex="0" aria-label="Выбранный пакет UART"></pre>
     <div id="uartList" role="region" aria-label="Пакеты UART"><div id="uartSpacer"></div></div>
-    <p class="uart-note">Привязка времени UART к аналоговому отсчёту приблизительная.</p>
+    <p class="uart-note" id="uartNote">Привязка времени UART к аналоговому отсчёту приблизительная.</p>
   </aside>
 </main>
 
@@ -381,16 +381,12 @@
         <option value="163.84">±163,84 мВ</option>
         <option value="40.96">±40,96 мВ · высокое разрешение, ×4</option>
       </select></div>
-      <div class="setting"><label for="uartCmd">UART cmd <span class="mono">0x</span></label><input id="uartCmd" class="mono" type="text" value="3C" maxlength="2" aria-label="UART cmd, шестнадцатеричное значение"></div>
-      <div class="setting"><label for="uartFormat">Формат UART-пакета</label><select id="uartFormat">
-        <option value="raw">payload = байты UART</option>
-        <option value="u16seq+raw">u16 seq + байты</option>
-        <option value="u32seq+raw">u32 seq + байты</option>
-        <option value="u32abs+raw">u32 abs sample + байты</option>
-      </select></div>
+      <div class="setting"><label for="uartBaud">Скорость UART, бод</label><input id="uartBaud" type="number" value="115200" min="300" max="921600" step="1"></div>
+      <div class="setting hint">PB4 RX · 8N1</div>
     </div>
     <div class="dialog-hints">
-      <p class="hint">UART: 0x3C — adapter ID, не подтверждённый протокол прошивки. Переключение формата не меняет хранилище.</p>
+      <div class="hint" id="uartCapability" role="status">Возможность UART будет проверена по PVER после подключения.</div>
+      <p class="hint">Задайте скорость передатчика. Скорость USB-порта от этого не меняется.</p>
       <div class="hint" id="storageEstimate"></div>
       <div class="hint" id="calInfo"></div>
       <div class="hint" id="storageInfo"></div>
@@ -425,7 +421,9 @@
       <div class="stat"><span>Ошибки кадров / устройства</span><b id="stBad">0 / 0</b></div>
       <div class="stat"><span>Оценка пропусков / кольцо</span><b id="stLoss">—</b></div>
       <div class="stat"><span>DIO сейчас</span><b id="stDio">—</b></div>
-      <div class="stat"><span>UART пакетов / потеряно</span><b id="stUart">0 / 0</b></div>
+      <div class="stat"><span>Веб-журнал UART: пакеты / вытеснено</span><b id="stUart">0 / 0</b></div>
+      <div class="stat"><span>Кольцо UART прибора: потеряно байт</span><b id="stUartSw">—</b></div>
+      <div class="stat"><span>UART: события переполнения FIFO / ошибки линии</span><b id="stUartHw">—</b></div>
       <div class="stat"><span>Кадр CPU</span><b id="stFrame">—</b></div>
       <div class="stat"><span>Окно</span><b id="stWindow">—</b></div>
       <div class="stat"><span>Режим</span><b id="stView">—</b></div>
@@ -453,13 +451,12 @@ const PPCore = (() => {
     STA: 0x03,
     GRG: 0x10,
     PVER: 0x14,
+    UART_CFG: 0x15,
     FRD: 0x18,
     ECAD: 0x38,
     EADC: 0x3A,
     SEQ: 0x3B,
-    // UART is not assigned by the current firmware protocol. 0x3C is an
-    // adapter default, not a claim about the firmware. The parser also accepts
-    // an explicit uartCommands list, so changing the ID does not touch storage.
+    // UART RX frames carry raw bytes in their payload.
     UART: 0x3C,
     I2C_PWR: 0x40,
     ERR_FLAG: 0x80,
@@ -482,6 +479,9 @@ const PPCore = (() => {
       blocksDropped: null,
       readsLostRing: null,
       i2cErrors: null,
+      uartSwDroppedBytes: null,
+      uartHwOverruns: null,
+      uartLineErrors: null,
     };
     if (payload.length >= 4) {
       const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
@@ -489,8 +489,54 @@ const PPCore = (() => {
       if (payload.length >= 8) out.blocksDropped = dv.getUint32(4, true);
       if (payload.length >= 12) out.readsLostRing = dv.getUint32(8, true);
       if (payload.length >= 16) out.i2cErrors = dv.getUint32(12, true);
+      if (payload.length >= 20) out.uartSwDroppedBytes = dv.getUint32(16, true);
+      if (payload.length >= 24) out.uartHwOverruns = dv.getUint32(20, true);
+      if (payload.length >= 28) out.uartLineErrors = dv.getUint32(24, true);
     }
     return out;
+  }
+
+  function hasUartCapability(payload) {
+    return !!payload && payload.length >= 4 && payload[0] >= 3 && (payload[1] & 0x02) !== 0;
+  }
+
+  function validUartBaud(baud) {
+    return Number.isInteger(baud) && baud >= 300 && baud <= 921600;
+  }
+
+  function encodeUartCfg(baud) {
+    // Zero is the protocol's explicit disarm command; user-selected baud is
+    // validated separately as 300..921600.
+    if (!Number.isInteger(baud) || (baud !== 0 && !validUartBaud(baud))) {
+      throw new RangeError('Скорость UART должна быть 0 для disarm или целым числом 300…921600 бод');
+    }
+    const packet = new Uint8Array(6);
+    packet[0] = 4;
+    packet[1] = CMD.UART_CFG;
+    new DataView(packet.buffer).setUint32(2, baud, true);
+    return packet;
+  }
+
+  function checkUartCfgReply(reply, expectedBaud) {
+    if (!reply) return { ok: false, reason: 'нет ответа или таймаут' };
+    if (reply.cmd === (CMD.UART_CFG | CMD.ERR_FLAG)) {
+      return { ok: false, reason: 'прошивка отвергла UART_CFG (ERR)' };
+    }
+    if (reply.cmd !== CMD.UART_CFG || !reply.payload || reply.payload.length !== 4) {
+      return { ok: false, reason: 'неверная длина или команда ответа UART_CFG' };
+    }
+    const echoedBaud = new DataView(reply.payload.buffer, reply.payload.byteOffset, 4).getUint32(0, true);
+    if (echoedBaud !== expectedBaud) {
+      return { ok: false, reason: 'UART_CFG вернул другую скорость (' + echoedBaud + ')' };
+    }
+    return { ok: true, baud: echoedBaud };
+  }
+
+  function createUtf8StreamDecoder(decoder = new TextDecoder('utf-8', { fatal: false })) {
+    return {
+      decode(bytes) { return decoder.decode(bytes, { stream: true }); },
+      flush() { return decoder.decode(); },
+    };
   }
 
   /** Incremental [size][cmd][payload] parser. All command payloads stay framed. */
@@ -564,8 +610,12 @@ const PPCore = (() => {
         const isError = (cmd & CMD.ERR_FLAG) !== 0;
         const plainCmd = cmd & 0x7F;
         if (isError) {
-          this.deviceErrors++;
-          if (this.onDeviceError) this.onDeviceError(plainCmd, payload);
+          // PVER ERR is expected from firmware that does not support UART,
+          // not a capture/device failure. Still deliver it to the command waiter.
+          if (plainCmd !== CMD.PVER) {
+            this.deviceErrors++;
+            if (this.onDeviceError) this.onDeviceError(plainCmd, payload);
+          }
           if (this.onFrame) this.onFrame(cmd, payload);
         } else if (plainCmd === CMD.EADC || plainCmd === CMD.SEQ) {
           let dataAt = 0;
@@ -1316,6 +1366,11 @@ const PPCore = (() => {
     RAW_BYTES_PER_PAIR,
     signed24,
     decodeStatus,
+    hasUartCapability,
+    validUartBaud,
+    encodeUartCfg,
+    checkUartCfgReply,
+    createUtf8StreamDecoder,
     StreamParser,
     RingStore,
     UartLog,
@@ -1352,10 +1407,11 @@ const CMD = C.CMD;
 let store = null;
 let uart = new C.UartLog(16 * 1024 * 1024, 100000);
 let parser = null;
-let cfg = { timeUs: 84, clkKhz: 1300, pktcnt: 20, shuntOhm: 0.33, shuntRangeMv: 163.84, uartCmd: 0x3C, uartFormat: 'raw' };
+let cfg = { timeUs: 84, clkKhz: 1300, pktcnt: 20, shuntOhm: 0.33, shuntRangeMv: 163.84, uartBaud: null };
 let calib = C.defaultCalibration();
 let recording = false;
 let acceptPairs = false;
+let uartArmed = false;
 let startedAt = 0;
 let stoppedAt = 0;
 let lastDio = null;
@@ -1436,7 +1492,7 @@ function noteSeq(seq) {
 
 function configureParser() {
   parser = new C.StreamParser({
-    uartCommands: [Number(cfg.uartCmd) || CMD.UART],
+    uartCommands: [CMD.UART],
     onPair(u, i, dio) {
       if (!acceptPairs) return;
       const abs = store.totalReceived;
@@ -1444,8 +1500,8 @@ function configureParser() {
       latestAbs = abs;
       lastDio = dio;
     },
-    onUart(payload, cmd) {
-      receiveUart(payload, cmd);
+    onUart(payload) {
+      if (acceptPairs && uartArmed && C.validUartBaud(cfg.uartBaud)) receiveUart(payload);
     },
     onSeq: noteSeq,
     onStatus(counters) {
@@ -1479,6 +1535,7 @@ function resetStore(capacity) {
   const safe = Math.max(64, Math.floor(capacity || 1));
   store = new C.RingStore(safe);
   acceptPairs = false;
+  uartArmed = false;
   recording = false;
   startedAt = 0;
   stoppedAt = 0;
@@ -1502,31 +1559,13 @@ function addEvent(type, data) {
   post({ type: 'event', eventType: type, data, t: C.now() - startedAt });
 }
 
-function receiveUart(payload, cmd) {
-  // Current firmware has no UART data command yet. The default adapter treats
-  // the complete payload as bytes, so the web side is useful as soon as a
-  // firmware ID is agreed; an indexed format can be selected without changing
-  // either the ring or renderer.
-  let abs = latestAbs;
-  let data = payload;
-  let flags = 0;
-  const format = cfg.uartFormat || 'raw';
-  if (format === 'u16seq+raw' && payload.length >= 2) {
-    const seq = payload[0] | (payload[1] << 8);
-    noteSeq(seq);
-    data = payload.subarray(2);
-  } else if (format === 'u32abs+raw' && payload.length >= 4) {
-    abs = (payload[0] | (payload[1] << 8) | (payload[2] << 16) | (payload[3] << 24)) >>> 0;
-    data = payload.subarray(4);
-  } else if (format === 'u32seq+raw' && payload.length >= 4) {
-    const seq = (payload[0] | (payload[1] << 8) | (payload[2] << 16) | (payload[3] << 24)) >>> 0;
-    noteSeq(seq & 0xFFFF);
-    data = payload.subarray(4);
-  }
-  if (abs < 0) abs = 0;
+function receiveUart(payload) {
+  // Firmware 0x3C payload is an unmodified byte stream; associate it with the
+  // latest parsed analog pair (the timestamp is approximate).
+  const abs = Math.max(0, latestAbs);
   const t = abs / pps();
-  uart.append(abs, t, data, flags);
-  pendingUart.push({ abs, t, data: new Uint8Array(data), flags });
+  uart.append(abs, t, payload, 0);
+  pendingUart.push({ abs, t, data: new Uint8Array(payload), flags: 0 });
 }
 
 function queueRecentUart(limit = 500) {
@@ -2297,6 +2336,7 @@ function saveCombined() {
       pairs_per_s: pps(),
       pairs_per_block: Math.floor(cfg.pktcnt / 2),
       group_bytes: 7,
+      ...(C.validUartBaud(cfg.uartBaud) ? { uart_baud: cfg.uartBaud } : {}),
     },
     calib,
     counts: { pairs: store.length, received: store.totalReceived, evicted: store.evicted },
@@ -2345,6 +2385,7 @@ async function openCombined(buffer) {
     clkKhz: header.cfg?.clk_khz || cfg.clkKhz,
     pktcnt: header.cfg?.pktcnt || cfg.pktcnt,
     shuntRangeMv: header.cfg?.shunt_range_mv || header.calib?.shunt_range_mv || 163.84,
+    uartBaud: C.validUartBaud(header.cfg?.uart_baud) ? header.cfg.uart_baud : null,
     pairsPerSecond: header.cfg?.pairs_per_s || null,
   };
   calib = header.calib || calib;
@@ -2406,21 +2447,23 @@ function exportUart(kind) {
     rows.push(',\n  "pairs_per_s": ' + pps());
     rows.push(',\n  "packets": [\n');
   }
-  const decoder = new TextDecoder('utf-8', { fatal: false });
+  const decoder = C.createUtf8StreamDecoder();
   for (let logical = 0; logical < uart.count; logical++) {
     const idx = uart.metaIndex(logical);
     const bytes = uart.read(logical, true);
+    let text = decoder.decode(bytes);
+    if (logical + 1 === uart.count) text += decoder.flush();
     const abs = uart.abs[idx];
     const t = uart.time[idx];
     if (kind === 'csv') {
       rows.push(logical + ',' + abs + ',' + t.toFixed(9) + ',' + bytes.length + ',"'
-        + C.bytesToHex(bytes) + '","' + decoder.decode(bytes).replace(/"/g, '""') + '"\n');
+        + C.bytesToHex(bytes) + '","' + text.replace(/"/g, '""') + '"\n');
     } else {
       let hex = '';
       for (let k = 0; k < bytes.length; k++) hex += bytes[k].toString(16).padStart(2, '0');
       rows.push('    {"logical":' + logical + ',"abs":' + abs + ',"t":' + t
         + ',"len":' + bytes.length + ',"hex":"' + hex + '","text":'
-        + JSON.stringify(decoder.decode(bytes)) + '}' + (logical + 1 < uart.count ? ',' : '') + '\n');
+        + JSON.stringify(text) + '}' + (logical + 1 < uart.count ? ',' : '') + '\n');
     }
   }
   if (kind === 'json') rows.push('  ]\n}\n');
@@ -2444,6 +2487,7 @@ function openPprec(buffer) {
   cfg = { ...cfg, timeUs: header.cfg?.time_us || cfg.timeUs, clkKhz: header.cfg?.clk_khz || cfg.clkKhz,
     pktcnt: header.cfg?.pktcnt || cfg.pktcnt,
     shuntRangeMv: header.cfg?.shunt_range_mv || header.calib?.shunt_range_mv || 163.84,
+    uartBaud: null,
     pairsPerSecond: filePps };
   calib = header.calib || calib;
 
@@ -2480,7 +2524,7 @@ async function runDemo(seconds, rate) {
   // pulses, a 1 Hz square wave and UART text packets. Runs in chunks so the
   // worker can report progress and the UI stays responsive.
   const total = Math.max(1, Math.round(seconds * rate));
-  cfg = { ...cfg, timeUs: 50, clkKhz: 1500, pktcnt: 20, pairsPerSecond: rate };
+  cfg = { ...cfg, timeUs: 50, clkKhz: 1500, pktcnt: 20, uartBaud: null, pairsPerSecond: rate };
   resetStore(total + 2 * C.BASE);
   recording = false;
   acceptPairs = false;
@@ -2597,6 +2641,10 @@ self.onmessage = (ev) => {
         latestAbs = store.totalReceived - 1;
         break;
       }
+      case 'uart-configured': {
+        uartArmed = acceptPairs && C.validUartBaud(cfg.uartBaud);
+        break;
+      }
       case 'bytes': {
         if (!store) break;
         const bytes = new Uint8Array(m.buffer);
@@ -2613,6 +2661,7 @@ self.onmessage = (ev) => {
       case 'finish': {
         recording = false;
         acceptPairs = false;
+        uartArmed = false;
         stoppedAt = C.now();
         flushUart(true);
         clampViewport();
@@ -2638,12 +2687,10 @@ self.onmessage = (ev) => {
         break;
       }
       case 'set-config': {
-        const oldUart = cfg.uartCmd + '/' + cfg.uartFormat;
         cfg = { ...cfg, ...m.cfg };
         cfg.pairsPerSecond = m.cfg.pairsPerSecond > 0 ? m.cfg.pairsPerSecond : null;
         if (m.calib) calib = m.calib;
         if (m.capacity && (!store || m.capacity !== store.capacity)) resetStore(m.capacity);
-        else if (oldUart !== cfg.uartCmd + '/' + cfg.uartFormat) configureParser();
         break;
       }
       case 'viewport': {
@@ -2721,13 +2768,12 @@ const PPCore = (() => {
     STA: 0x03,
     GRG: 0x10,
     PVER: 0x14,
+    UART_CFG: 0x15,
     FRD: 0x18,
     ECAD: 0x38,
     EADC: 0x3A,
     SEQ: 0x3B,
-    // UART is not assigned by the current firmware protocol. 0x3C is an
-    // adapter default, not a claim about the firmware. The parser also accepts
-    // an explicit uartCommands list, so changing the ID does not touch storage.
+    // UART RX frames carry raw bytes in their payload.
     UART: 0x3C,
     I2C_PWR: 0x40,
     ERR_FLAG: 0x80,
@@ -2750,6 +2796,9 @@ const PPCore = (() => {
       blocksDropped: null,
       readsLostRing: null,
       i2cErrors: null,
+      uartSwDroppedBytes: null,
+      uartHwOverruns: null,
+      uartLineErrors: null,
     };
     if (payload.length >= 4) {
       const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
@@ -2757,8 +2806,54 @@ const PPCore = (() => {
       if (payload.length >= 8) out.blocksDropped = dv.getUint32(4, true);
       if (payload.length >= 12) out.readsLostRing = dv.getUint32(8, true);
       if (payload.length >= 16) out.i2cErrors = dv.getUint32(12, true);
+      if (payload.length >= 20) out.uartSwDroppedBytes = dv.getUint32(16, true);
+      if (payload.length >= 24) out.uartHwOverruns = dv.getUint32(20, true);
+      if (payload.length >= 28) out.uartLineErrors = dv.getUint32(24, true);
     }
     return out;
+  }
+
+  function hasUartCapability(payload) {
+    return !!payload && payload.length >= 4 && payload[0] >= 3 && (payload[1] & 0x02) !== 0;
+  }
+
+  function validUartBaud(baud) {
+    return Number.isInteger(baud) && baud >= 300 && baud <= 921600;
+  }
+
+  function encodeUartCfg(baud) {
+    // Zero is the protocol's explicit disarm command; user-selected baud is
+    // validated separately as 300..921600.
+    if (!Number.isInteger(baud) || (baud !== 0 && !validUartBaud(baud))) {
+      throw new RangeError('Скорость UART должна быть 0 для disarm или целым числом 300…921600 бод');
+    }
+    const packet = new Uint8Array(6);
+    packet[0] = 4;
+    packet[1] = CMD.UART_CFG;
+    new DataView(packet.buffer).setUint32(2, baud, true);
+    return packet;
+  }
+
+  function checkUartCfgReply(reply, expectedBaud) {
+    if (!reply) return { ok: false, reason: 'нет ответа или таймаут' };
+    if (reply.cmd === (CMD.UART_CFG | CMD.ERR_FLAG)) {
+      return { ok: false, reason: 'прошивка отвергла UART_CFG (ERR)' };
+    }
+    if (reply.cmd !== CMD.UART_CFG || !reply.payload || reply.payload.length !== 4) {
+      return { ok: false, reason: 'неверная длина или команда ответа UART_CFG' };
+    }
+    const echoedBaud = new DataView(reply.payload.buffer, reply.payload.byteOffset, 4).getUint32(0, true);
+    if (echoedBaud !== expectedBaud) {
+      return { ok: false, reason: 'UART_CFG вернул другую скорость (' + echoedBaud + ')' };
+    }
+    return { ok: true, baud: echoedBaud };
+  }
+
+  function createUtf8StreamDecoder(decoder = new TextDecoder('utf-8', { fatal: false })) {
+    return {
+      decode(bytes) { return decoder.decode(bytes, { stream: true }); },
+      flush() { return decoder.decode(); },
+    };
   }
 
   /** Incremental [size][cmd][payload] parser. All command payloads stay framed. */
@@ -2832,8 +2927,12 @@ const PPCore = (() => {
         const isError = (cmd & CMD.ERR_FLAG) !== 0;
         const plainCmd = cmd & 0x7F;
         if (isError) {
-          this.deviceErrors++;
-          if (this.onDeviceError) this.onDeviceError(plainCmd, payload);
+          // PVER ERR is expected from firmware that does not support UART,
+          // not a capture/device failure. Still deliver it to the command waiter.
+          if (plainCmd !== CMD.PVER) {
+            this.deviceErrors++;
+            if (this.onDeviceError) this.onDeviceError(plainCmd, payload);
+          }
           if (this.onFrame) this.onFrame(cmd, payload);
         } else if (plainCmd === CMD.EADC || plainCmd === CMD.SEQ) {
           let dataAt = 0;
@@ -3584,6 +3683,11 @@ const PPCore = (() => {
     RAW_BYTES_PER_PAIR,
     signed24,
     decodeStatus,
+    hasUartCapability,
+    validUartBaud,
+    encodeUartCfg,
+    checkUartCfgReply,
+    createUtf8StreamDecoder,
     StreamParser,
     RingStore,
     UartLog,
@@ -3615,13 +3719,14 @@ const state = {
   reader: null,
   writer: null,
   reading: false,
+  connecting: false,
   recording: false,
   starting: false,
   stopping: false,
   opening: false,
   hardwareStopUnconfirmed: false,
   stopAcknowledged: true,
-  cfg: { timeUs: 84, clkKhz: 1300, pktcnt: 20, shuntOhm: 0.33, shuntRangeMv: 163.84, uartCmd: 0x3C, uartFormat: 'raw' },
+  cfg: { timeUs: 84, clkKhz: 1300, pktcnt: 20, shuntOhm: 0.33, shuntRangeMv: 163.84, uartBaud: null },
   device: {},
   stats: null,
   lastFrame: null,
@@ -3640,6 +3745,7 @@ const state = {
   selectedUart: null,
   frameTimes: [],
   statusTimer: null,
+  statusRequest: null,
   demoRunning: false,
 };
 
@@ -3657,7 +3763,7 @@ const SPEEDS = [
 const worker = new Worker(URL.createObjectURL(new Blob([WORKER_SOURCE], { type: 'text/javascript' })));
 const canvas = $('chart');
 const ctx2d = canvas.getContext('2d');
-const textDecoder = new TextDecoder('utf-8', { fatal: false });
+let textDecoder = new TextDecoder('utf-8', { fatal: false });
 
 function log(text, cls = '') {
   const line = document.createElement('div');
@@ -3737,6 +3843,21 @@ function buildCfgPacket() {
   return p;
 }
 
+function updateUartCapabilityUi() {
+  const el = $('uartCapability');
+  if (!el) return;
+  if (!state.port) {
+    el.textContent = 'Поддержка UART будет проверена после подключения.';
+  } else if (!state.device.uartChecked) {
+    el.textContent = 'Проверка поддержки UART…';
+  } else if (state.device.uartAvailable) {
+    el.textContent = 'Поддержка UART подтверждена прошивкой.';
+  } else {
+    el.textContent = 'UART не поддерживается: ' + (state.device.uartReason || 'прошивка не подтвердила поддержку')
+      + '. Аналоговая запись доступна.';
+  }
+}
+
 function onDeviceFrame(cmd, payload) {
   const p = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
   if (cmd === CMD.VER && p.length >= 4) {
@@ -3752,6 +3873,20 @@ function onDeviceFrame(cmd, payload) {
     state.pending.delete(cmd & 0x7F);
     w.resolve({ cmd, payload: p });
   }
+}
+
+function requestStatus(timeoutMs = 900) {
+  if (state.statusRequest) return state.statusRequest;
+  const request = sendCmd(new Uint8Array([0, CMD.STA]), CMD.STA, timeoutMs, 0)
+    .finally(() => { if (state.statusRequest === request) state.statusRequest = null; });
+  state.statusRequest = request;
+  return request;
+}
+
+async function setDeviceUartBaud(baud) {
+  const reply = await sendCmd(C.encodeUartCfg(baud), CMD.UART_CFG, 1500, 0);
+  const checked = C.checkUartCfgReply(reply, baud);
+  if (!checked.ok) throw new Error('UART: ' + checked.reason);
 }
 
 function sendCmd(bytes, expect, timeoutMs = 1500, retries = 2) {
@@ -3773,15 +3908,25 @@ function sendCmd(bytes, expect, timeoutMs = 1500, retries = 2) {
 }
 
 async function connect() {
+  if (state.connecting) return;
   if (!('serial' in navigator)) {
     logErr('Web Serial недоступен. Нужен Chrome/Edge в Windows; страница работает и при file://.');
     return;
   }
+  state.connecting = true;
+  state.device.uartAvailable = false;
+  state.device.uartChecked = false;
+  updateCaptureControls();
   try {
     state.port = await navigator.serial.requestPort();
     await state.port.open({ baudRate: 115200 });
+    if (typeof state.port.setSignals === 'function') {
+      try { await state.port.setSignals({ dataTerminalReady: true }); }
+      catch (e) { log('DTR не включён: ' + e.message); }
+    }
     state.writer = state.port.writable.getWriter();
     state.reader = state.port.readable.getReader();
+    updateUartCapabilityUi();
     state.reading = true;
     $('butConnect').textContent = 'Отключить';
     $('devInfo').textContent = $('devInfo').title = 'порт открыт';
@@ -3794,8 +3939,28 @@ async function connect() {
     await sendCmd(new Uint8Array([2, CMD.GRG, 0x80, 0xFE]), CMD.GRG);
     await sendCmd(new Uint8Array([2, CMD.GRG, 0x80, 0xFF]), CMD.GRG);
     const pver = await sendCmd(new Uint8Array([0, CMD.PVER]), CMD.PVER, 700, 0);
-    if (pver) log('PVER: версия ' + pver.payload[0] + ', flags 0x' + (pver.payload[1] || 0).toString(16));
-    else log('прошивка не ответила на PVER (старая версия протокола)');
+    if (!pver) {
+      state.device.uartAvailable = false;
+      state.device.uartReason = 'нет ответа на PVER (старая прошивка)';
+      log('прошивка не ответила на PVER; аналоговая запись доступна, UART отключён');
+    } else if (pver.cmd & CMD.ERR_FLAG) {
+      state.device.uartAvailable = false;
+      state.device.uartReason = 'PVER вернул ERR';
+      log('PVER вернул ERR; аналоговая запись доступна, UART отключён');
+    } else {
+      state.device.uartAvailable = C.hasUartCapability(pver.payload);
+      if (state.device.uartAvailable) {
+        state.device.uartReason = '';
+        log('PVER: версия ' + pver.payload[0] + ', flags 0x' + (pver.payload[1] || 0).toString(16));
+      } else {
+        state.device.uartReason = pver.payload.length < 4
+          ? 'короткий ответ PVER'
+          : 'нужны версия ≥3 и флаг 0x02';
+        log(state.device.uartReason + '; аналоговая запись доступна, UART отключён');
+      }
+    }
+    state.device.uartChecked = true;
+    updateUartCapabilityUi();
     if (state.hardwareStopUnconfirmed) {
       const stopped = await sendCmd(new Uint8Array([1, CMD.CFG, 0]), CMD.CFG, 1500, 1);
       if (stopped && !(stopped.cmd & CMD.ERR_FLAG)) {
@@ -3808,7 +3973,21 @@ async function connect() {
       }
     }
   } catch (e) {
+    if (!state.reading) {
+      try {
+        if (state.reader) { await state.reader.cancel(); state.reader.releaseLock(); }
+        if (state.writer) state.writer.releaseLock();
+        if (state.port) await state.port.close();
+      } catch (_) { /* the port may already have disconnected */ }
+      state.reader = state.writer = null;
+      state.port = null;
+      $('butConnect').textContent = 'Подключить';
+      $('devInfo').hidden = true;
+    }
     logErr('не удалось открыть порт: ' + e);
+  } finally {
+    state.connecting = false;
+    updateCaptureControls();
   }
 }
 
@@ -3836,6 +4015,7 @@ async function disconnect() {
     if (state.writer) { state.writer.releaseLock(); state.writer = null; }
     if (state.port) await state.port.close();
     state.port = null;
+    updateUartCapabilityUi();
     $('butConnect').textContent = 'Подключить';
     $('butConnect').title = '';
     $('devInfo').hidden = true;
@@ -3848,21 +4028,20 @@ async function disconnect() {
 
 // ---------------------------------------------------------------- capture
 function readConfig() {
-  const uartCmd = parseInt($('uartCmd').value, 16);
   state.cfg = {
     timeUs: Number($('speed').value),
     clkKhz: Number($('clk').value),
     pktcnt: Number($('pktcnt').value),
     shuntOhm: Number($('shunt').value),
     shuntRangeMv: Number($('adcRange').value),
-    uartCmd: Number.isFinite(uartCmd) ? uartCmd : 0x3C,
-    uartFormat: $('uartFormat').value,
+    uartBaud: Number($('uartBaud').value),
   };
   return state.cfg;
 }
 
 function setConfigDisabled(disabled) {
-  for (const id of ['speed', 'retention', 'clk', 'pktcnt', 'shunt', 'adcRange', 'uartCmd', 'uartFormat']) $(id).disabled = disabled;
+  for (const id of ['speed', 'retention', 'clk', 'pktcnt', 'shunt', 'adcRange']) $(id).disabled = disabled;
+  $('uartBaud').disabled = disabled || (!!state.port && state.device.uartChecked && !state.device.uartAvailable);
 }
 
 function capacityForConfig() {
@@ -3871,9 +4050,15 @@ function capacityForConfig() {
 
 async function startRecording() {
   if (state.opening || state.demoRunning) return;
-  if (!state.port || state.starting || state.recording || state.stopping) return;
+  if (!state.port || state.connecting || state.starting || state.recording || state.stopping) return;
   if (state.hardwareStopUnconfirmed) { logErr('сначала переподключите прибор и подтвердите остановку'); return; }
   readConfig();
+  const uartSupported = state.device.uartAvailable === true;
+  if (uartSupported && !C.validUartBaud(state.cfg.uartBaud)) {
+    logErr('Скорость UART должна быть целым числом 300…921600 бод');
+    return;
+  }
+  state.cfg.uartBaud = uartSupported ? state.cfg.uartBaud : null;
   if (state.cfg.pktcnt < 2 || state.cfg.pktcnt > 34 || state.cfg.pktcnt % 2) {
     logErr('pktcnt: чётное число 2…34');
     return;
@@ -3888,6 +4073,8 @@ async function startRecording() {
   clearSample();
   updateCaptureControls();
   const capacity = capacityForConfig();
+  let uartCfgAttempted = false;
+  let cfgTimedOut = false;
   try {
     const ready = waitForWorker('ready');
     worker.postMessage({
@@ -3900,20 +4087,45 @@ async function startRecording() {
     // Приём включаем до CFG: поток может начаться сразу после ответа прибора.
     worker.postMessage({ type: 'arm' });
     const frd = await sendCmd(new Uint8Array([1, CMD.FRD, 2]), CMD.FRD);
-    if (!frd) throw new Error('нет подтверждения FRD');
+    if (!frd || frd.cmd & CMD.ERR_FLAG) throw new Error('прибор не подтвердил формат измерений FRD');
+    if (state.device.uartAvailable) {
+      uartCfgAttempted = true;
+      await setDeviceUartBaud(state.cfg.uartBaud);
+      worker.postMessage({ type: 'uart-configured' });
+      log('UART RX настроен: ' + int(state.cfg.uartBaud) + ' бод · PB4 · 8N1');
+    } else {
+      log('UART отключён: ' + (state.device.uartReason || 'прошивка не подтвердила поддержку')
+        + '; аналоговая запись продолжается без UART');
+    }
     const resp = await sendCmd(buildCfgPacket(), CMD.CFG);
-    if (!resp) throw new Error('нет подтверждения CFG');
+    if (!resp) {
+      cfgTimedOut = true;
+      throw new Error('нет подтверждения CFG');
+    }
     if (resp.cmd & CMD.ERR_FLAG) throw new Error('прибор отверг CFG (50 мкс требует clk ≥ 1400)');
     worker.postMessage({ type: 'start' });
     state.recording = true;
     setFollow(false);
     state.statusTimer = setInterval(() => {
-      if (state.recording) sendCmd(new Uint8Array([0, CMD.STA]), CMD.STA, 900, 0);
+      if (state.recording) requestStatus(900);
     }, 2000);
     log('измерение начато: ' + (1e6 / (2 * state.cfg.timeUs)).toFixed(1) + ' пар/с, ёмкость '
       + int(capacity) + ' пар');
   } catch (e) {
-    logErr('старт: ' + e.message);
+    let message = e.message;
+    if (cfgTimedOut) {
+      const stopReply = await sendCmd(new Uint8Array([1, CMD.CFG, 0]), CMD.CFG, 1500, 1);
+      state.stopAcknowledged = !!stopReply && !(stopReply.cmd & CMD.ERR_FLAG);
+      if (!state.stopAcknowledged) {
+        state.hardwareStopUnconfirmed = true;
+        message += '; прибор не подтвердил остановку';
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    } else if (uartCfgAttempted && !state.recording) {
+      try { await setDeviceUartBaud(0); }
+      catch (disarmError) { message += '; не удалось подтвердить UART disarm: ' + disarmError.message; }
+    }
+    logErr('старт: ' + message);
     worker.postMessage({ type: 'finish' });
     if (state.recording) await stopRecording(true);
   } finally {
@@ -3932,6 +4144,10 @@ async function stopRecording(silent = false) {
     const reply = await sendCmd(new Uint8Array([1, CMD.CFG, 0]), CMD.CFG, 1500, 2);
     state.stopAcknowledged = !!reply && !(reply.cmd & CMD.ERR_FLAG);
     await new Promise((r) => setTimeout(r, 250));
+    // Drain the UART tail first. Settle a periodic STA, then request one final
+    // post-shutdown snapshot only from UART-capable firmware.
+    if (state.statusRequest) await state.statusRequest;
+    if (state.device.uartAvailable && state.stopAcknowledged) await requestStatus(900);
     const finished = waitForWorker('finished');
     worker.postMessage({ type: 'finish' });
     await finished;
@@ -3954,8 +4170,10 @@ function updateWarnings() {
   const messages = [];
   if (state.lastError) messages.push(state.lastError);
   else if (state.hardwareStopUnconfirmed) messages.push('Прибор не подтвердил остановку');
-  if (s?.badFrames || s?.deviceErrors || s?.counters?.i2cErrors) messages.push('Ошибки кадров / прибора');
-  if (s?.seqLost || s?.uartDroppedPackets || s?.counters?.blocksDropped || s?.counters?.readsLostRing) {
+  if (s?.badFrames || s?.deviceErrors || s?.counters?.i2cErrors || s?.counters?.uartHwOverruns
+    || s?.counters?.uartLineErrors) messages.push('Ошибки кадров / прибора / UART');
+  if (s?.seqLost || s?.uartDroppedPackets || s?.counters?.blocksDropped || s?.counters?.readsLostRing
+    || s?.counters?.uartSwDroppedBytes) {
     messages.push('Потери данных');
   } else if (s?.loss?.missingPairsUpperBound) messages.push('Возможны пропуски');
   const text = messages.join(' · ');
@@ -3964,12 +4182,22 @@ function updateWarnings() {
   alert.hidden = !text;
 }
 
+function updateUartNote() {
+  $('uartNote').textContent = state.source === 'demo'
+    ? 'Демо: синтетические UART-пакеты, не данные RX прибора.'
+    : state.source === 'file'
+      ? 'UART-журнал загружен из файла; привязка времени к аналогу приблизительная.'
+      : 'Привязка времени UART к аналоговому отсчёту приблизительная.';
+}
+
 function updateCaptureControls() {
-  const { port, stats, recording, starting, stopping, opening, demoRunning, hardwareStopUnconfirmed, source } = state;
+  const { port, stats, recording, starting, stopping, opening, demoRunning, connecting, hardwareStopUnconfirmed, source } = state;
+  updateUartNote();
   const replacing = starting || opening || demoRunning;
   const locked = replacing || recording || stopping;
+  $('butConnect').disabled = connecting;
   $('butStart').hidden = recording || stopping;
-  $('butStart').disabled = !port || locked || hardwareStopUnconfirmed;
+  $('butStart').disabled = !port || locked || connecting || hardwareStopUnconfirmed;
   $('butStop').hidden = !recording && !stopping;
   $('butStop').disabled = starting || stopping;
   $('butOpen').disabled = $('butDemo').disabled = $('butClear').disabled = locked;
@@ -3982,6 +4210,7 @@ function updateCaptureControls() {
   const [mode, text] = stopping ? ['busy', 'Остановка']
     : recording ? ['active', 'Запись']
     : starting ? ['busy', 'Запуск']
+    : connecting ? ['busy', 'Подключение']
     : opening ? ['busy', 'Открытие']
     : demoRunning ? ['busy', 'Подготовка демо']
     : source === 'demo' ? ['ready', 'Демо']
@@ -4016,7 +4245,14 @@ function renderStats(s) {
   $('stMem').textContent = mib(s.storage.totalBytes) + ' (raw ' + mib(s.storage.rawBytes)
     + ' + LOD ' + (s.storage.summaryBytes / 1024).toFixed(0) + ' КиБ)';
   $('stBad').textContent = s.badFrames + ' / ' + s.deviceErrors;
-  $('stUart').textContent = int(s.uartPackets) + ' / ' + int(s.uartDroppedPackets);
+  $('stUart').textContent = int(s.uartPackets) + ' / ' + int(s.uartDroppedPackets)
+    + ' пак. · ' + int(s.uartDroppedBytes) + ' Б';
+  const counters = s.counters;
+  $('stUartSw').textContent = counters?.uartSwDroppedBytes == null ? 'нет данных'
+    : int(counters.uartSwDroppedBytes) + ' Б';
+  $('stUartHw').textContent = counters?.uartHwOverruns == null && counters?.uartLineErrors == null
+    ? 'нет данных'
+    : int(counters.uartHwOverruns || 0) + ' / ' + int(counters.uartLineErrors || 0);
   $('stDio').textContent = s.lastDio === null ? '—' : '0x' + hex2(s.lastDio)
     + '  ' + (s.lastDio & 255).toString(2).padStart(8, '0');
   const losses = [];
@@ -4094,11 +4330,12 @@ function updateUartCount(packets, dropped) {
   const count = $('uartCount');
   count.textContent = int(packets);
   count.hidden = !packets;
-  $('uartInfo').textContent = 'пакетов ' + int(packets) + (dropped ? ', потеряно ' + int(dropped) : '');
+  $('uartInfo').textContent = 'пакетов ' + int(packets) + (dropped ? ', веб-журнал вытеснил ' + int(dropped) : '');
 }
 
 function resetUartView() {
   state.uartRecent = [];
+  textDecoder = new TextDecoder('utf-8', { fatal: false });
   state.uartItems = state.uartRecent;
   state.uartQueryActive = false;
   state.uartQueryText = '';
@@ -4117,7 +4354,7 @@ function appendUartBatch(m) {
   const all = new Uint8Array(m.buffer);
   for (const it of m.items) {
     const bytes = all.subarray(it.offset, it.offset + it.len);
-    const fullText = textDecoder.decode(bytes);
+    const fullText = textDecoder.decode(bytes, { stream: true });
     const printable = fullText.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '.');
     state.uartRecent.push({
       logical: -1,
@@ -4441,6 +4678,7 @@ async function openFile(file) {
 function startDemo(seconds) {
   if (state.recording || state.starting || state.stopping || state.demoRunning || state.opening) return;
   state.demoRunning = true;
+  state.source = 'demo';
   state.stats = null;
   state.lastError = '';
   resetUartView();
@@ -4653,8 +4891,7 @@ function init() {
   $('retention').value = '300';
   $('shunt').value = '0.33';
   $('adcRange').value = '163.84';
-  $('uartCmd').value = '3C';
-  $('uartFormat').value = 'raw';
+  $('uartBaud').value = '115200';
   state.calib = C.defaultCalibration();
 
   $('butConnect').addEventListener('click', () => (state.port ? disconnect() : connect()));
@@ -4726,14 +4963,6 @@ function init() {
   for (const id of ['speed', 'retention', 'clk', 'pktcnt', 'shunt', 'adcRange']) {
     $(id).addEventListener('change', updateStorageEstimate);
   }
-  $('uartCmd').addEventListener('change', () => {
-    readConfig();
-    worker.postMessage({ type: 'set-config', cfg: state.cfg });
-  });
-  $('uartFormat').addEventListener('change', () => {
-    readConfig();
-    worker.postMessage({ type: 'set-config', cfg: state.cfg });
-  });
 
   $('uartList').addEventListener('scroll', () => renderUartList(false));
   $('uartList').addEventListener('click', (e) => {
@@ -4754,6 +4983,7 @@ function init() {
   initChart();
   resetUartView();
   updateStorageEstimate();
+  updateUartCapabilityUi();
   updateCaptureControls();
   setInterval(() => worker.postMessage({ type: 'poll' }), 500);
   window.addEventListener('beforeunload', (e) => {
@@ -4768,7 +4998,7 @@ function init() {
   const initialReady = autoDemo ? waitForWorker('ready', 10000) : null;
   worker.postMessage({
     type: 'init',
-    cfg: state.cfg,
+    cfg: { ...state.cfg, uartBaud: null },
     calib: C.defaultCalibration(),
     capacity: Math.ceil(1e6 / (2 * 84) * 300),
   });

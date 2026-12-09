@@ -15,13 +15,12 @@ const PPCore = (() => {
     STA: 0x03,
     GRG: 0x10,
     PVER: 0x14,
+    UART_CFG: 0x15,
     FRD: 0x18,
     ECAD: 0x38,
     EADC: 0x3A,
     SEQ: 0x3B,
-    // UART is not assigned by the current firmware protocol. 0x3C is an
-    // adapter default, not a claim about the firmware. The parser also accepts
-    // an explicit uartCommands list, so changing the ID does not touch storage.
+    // UART RX frames carry raw bytes in their payload.
     UART: 0x3C,
     I2C_PWR: 0x40,
     ERR_FLAG: 0x80,
@@ -44,6 +43,9 @@ const PPCore = (() => {
       blocksDropped: null,
       readsLostRing: null,
       i2cErrors: null,
+      uartSwDroppedBytes: null,
+      uartHwOverruns: null,
+      uartLineErrors: null,
     };
     if (payload.length >= 4) {
       const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
@@ -51,8 +53,54 @@ const PPCore = (() => {
       if (payload.length >= 8) out.blocksDropped = dv.getUint32(4, true);
       if (payload.length >= 12) out.readsLostRing = dv.getUint32(8, true);
       if (payload.length >= 16) out.i2cErrors = dv.getUint32(12, true);
+      if (payload.length >= 20) out.uartSwDroppedBytes = dv.getUint32(16, true);
+      if (payload.length >= 24) out.uartHwOverruns = dv.getUint32(20, true);
+      if (payload.length >= 28) out.uartLineErrors = dv.getUint32(24, true);
     }
     return out;
+  }
+
+  function hasUartCapability(payload) {
+    return !!payload && payload.length >= 4 && payload[0] >= 3 && (payload[1] & 0x02) !== 0;
+  }
+
+  function validUartBaud(baud) {
+    return Number.isInteger(baud) && baud >= 300 && baud <= 921600;
+  }
+
+  function encodeUartCfg(baud) {
+    // Zero is the protocol's explicit disarm command; user-selected baud is
+    // validated separately as 300..921600.
+    if (!Number.isInteger(baud) || (baud !== 0 && !validUartBaud(baud))) {
+      throw new RangeError('Скорость UART должна быть 0 для disarm или целым числом 300…921600 бод');
+    }
+    const packet = new Uint8Array(6);
+    packet[0] = 4;
+    packet[1] = CMD.UART_CFG;
+    new DataView(packet.buffer).setUint32(2, baud, true);
+    return packet;
+  }
+
+  function checkUartCfgReply(reply, expectedBaud) {
+    if (!reply) return { ok: false, reason: 'нет ответа или таймаут' };
+    if (reply.cmd === (CMD.UART_CFG | CMD.ERR_FLAG)) {
+      return { ok: false, reason: 'прошивка отвергла UART_CFG (ERR)' };
+    }
+    if (reply.cmd !== CMD.UART_CFG || !reply.payload || reply.payload.length !== 4) {
+      return { ok: false, reason: 'неверная длина или команда ответа UART_CFG' };
+    }
+    const echoedBaud = new DataView(reply.payload.buffer, reply.payload.byteOffset, 4).getUint32(0, true);
+    if (echoedBaud !== expectedBaud) {
+      return { ok: false, reason: 'UART_CFG вернул другую скорость (' + echoedBaud + ')' };
+    }
+    return { ok: true, baud: echoedBaud };
+  }
+
+  function createUtf8StreamDecoder(decoder = new TextDecoder('utf-8', { fatal: false })) {
+    return {
+      decode(bytes) { return decoder.decode(bytes, { stream: true }); },
+      flush() { return decoder.decode(); },
+    };
   }
 
   /** Incremental [size][cmd][payload] parser. All command payloads stay framed. */
@@ -126,8 +174,12 @@ const PPCore = (() => {
         const isError = (cmd & CMD.ERR_FLAG) !== 0;
         const plainCmd = cmd & 0x7F;
         if (isError) {
-          this.deviceErrors++;
-          if (this.onDeviceError) this.onDeviceError(plainCmd, payload);
+          // PVER ERR is expected from firmware that does not support UART,
+          // not a capture/device failure. Still deliver it to the command waiter.
+          if (plainCmd !== CMD.PVER) {
+            this.deviceErrors++;
+            if (this.onDeviceError) this.onDeviceError(plainCmd, payload);
+          }
           if (this.onFrame) this.onFrame(cmd, payload);
         } else if (plainCmd === CMD.EADC || plainCmd === CMD.SEQ) {
           let dataAt = 0;
@@ -878,6 +930,11 @@ const PPCore = (() => {
     RAW_BYTES_PER_PAIR,
     signed24,
     decodeStatus,
+    hasUartCapability,
+    validUartBaud,
+    encodeUartCfg,
+    checkUartCfgReply,
+    createUtf8StreamDecoder,
     StreamParser,
     RingStore,
     UartLog,

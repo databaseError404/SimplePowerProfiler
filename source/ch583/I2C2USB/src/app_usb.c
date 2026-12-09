@@ -17,6 +17,7 @@
 #include "app_drv_fifo.h"
 #include "app_usb.h"
 #include "i2c_dev.h"
+#include "uart_rx.h"
 
 #if DEBUG_USB
 uint32_t debug_usb;
@@ -466,6 +467,7 @@ void USB_IRQHandler( void )
                   AdcInit(EP0_Databuf[2] & (1<<0));   // bit0: DTR,  bit1: RTS
 #endif
 
+                  UART0RxHostSetActive((EP0_Databuf[2] & (1 << 0)) != 0);
 #if USE_I2C_DEV
                   app_cmd_buf[0] = 1;
                   app_cmd_buf[1] = CMD_I2C_PWR;
@@ -660,6 +662,7 @@ void USB_IRQHandler( void )
           R8_USB_INT_FG = RB_UIF_TRANSFER;
       }
   } else if (intflag & RB_UIF_BUS_RST) {   // USB bus reset
+      UART0RxHostSetActive(0);
       R8_USB_DEV_AD = 0;
       R8_UEP0_CTRL = UEP_R_RES_ACK | UEP_T_RES_NAK;
       R8_UEP1_CTRL = UEP_R_RES_ACK | UEP_T_RES_NAK | RB_UEP_AUTO_TOG;
