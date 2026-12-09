@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; worker-src blob:; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>PowerProfiler — быстрый просмотр U/I/DIO/UART</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 12px 16px 44px; background: #14171b; color: #e6eaee;
+         font: 13px/1.45 "Segoe UI", system-ui, sans-serif; }
+  h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  h2 { margin: 18px 0 7px; font-size: 13px; color: #9fb2c4; font-weight: 600; }
+  button, input, select { font: inherit; }
+  button, input[type=number], input[type=text], select {
+    background: #1d2229; color: #e6eaee; border: 1px solid #343d48; border-radius: 6px; padding: 5px 8px;
+  }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { border-color: #52718e; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.primary { background: #235d8c; border-color: #337caf; }
+  button.danger { background: #772f35; border-color: #a0434b; }
+  input[type=number] { width: 82px; }
+  input[type=text] { min-width: 150px; }
+  label { display: inline-flex; align-items: center; gap: 5px; }
+  .row { display: flex; flex-wrap: wrap; gap: 7px 12px; align-items: center; margin: 7px 0; }
+  .muted, .hint { color: #8795a3; font-size: 12px; }
+  .hint { margin: 5px 0; }
+  #chartWrap { position: relative; width: 100%; height: clamp(460px, 62vh, 780px); margin-top: 8px; }
+  #chart { position: absolute; inset: 0; width: 100%; height: 100%; display: block; background: #101215;
+           border: 1px solid #2b333d; border-radius: 8px; cursor: crosshair; touch-action: none; }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(190px,1fr)); gap: 6px 12px; }
+  .stat { padding: 6px 9px; border: 1px solid #2a313a; border-radius: 7px; background: #191d23; min-height: 48px; }
+  .stat span { color: #8795a3; font-size: 11px; }
+  .stat b { display: block; margin-top: 2px; font-size: 14px; font-weight: 600; }
+  #log { height: 130px; overflow: auto; white-space: pre-wrap; padding: 7px 9px;
+         background: #101215; border: 1px solid #2a313a; border-radius: 7px;
+         font: 12px/1.45 Consolas, monospace; }
+  #log .err { color: #ff9696; }
+  #progress { color: #d9c8ff; }
+  #curInfo { color: #b9c6d2; }
+  .uart-toolbar { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+  #uartList { position: relative; height: 280px; overflow: auto; background: #0e1114;
+              border: 1px solid #2a313a; border-radius: 7px; font: 12px/27px Consolas, monospace; }
+  #uartSpacer { position: relative; width: 100%; }
+  .uart-row { position: absolute; left: 0; right: 0; height: 27px; display: flex; align-items: center; gap: 10px;
+              padding: 0 9px; border: 0; border-bottom: 1px solid #1d232a; border-radius: 0; background: transparent;
+              text-align: left; font: inherit; white-space: nowrap; }
+  .uart-row:hover { background: #182029; }
+  .uart-row.selected { background: #233246; }
+  .uart-time { flex: 0 0 92px; color: #a98adb; }
+  .uart-preview { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; color: #d2dae1; }
+  .uart-len { flex: 0 0 52px; text-align: right; color: #7f8d9a; }
+  .uart-empty { padding: 12px; color: #758390; }
+  #uartSelected { min-height: 76px; max-height: 140px; overflow: auto; white-space: pre-wrap; margin-top: 7px;
+                  padding: 8px; background: #101215; border: 1px solid #2a313a; border-radius: 7px;
+                  font: 12px/1.45 Consolas, monospace; color: #c9d2db; }
+  .mono { font-family: Consolas, monospace; }
+  .pill { display: inline-block; padding: 1px 6px; border: 1px solid #34404c; border-radius: 999px; color: #9fb0bf; }
+  @media (max-width: 700px) { body { padding: 8px; } .metrics { grid-template-columns: 1fr 1fr; } }
+</style>
+</head>
+<body>
+<h1>PowerProfiler — быстрый просмотр U/I + 8 DIO + UART</h1>
+<div class="muted">Standalone, без библиотек и сервера. Кольцо 5/30 минут, инкрементальные summary-блоки,
+минимум чтения сырых точек при обзоре. Данные не покидают браузер.</div>
+
+<h2>Запись / источник</h2>
+<div class="row">
+  <button id="butConnect">Подключить</button>
+  <span id="devInfo" class="muted">прибор не подключён</span>
+  <button id="butStart" class="primary" disabled>Начать</button>
+  <button id="butStop" class="danger" disabled>Остановить</button>
+  <button id="butSave" disabled>Сохранить .ppv2 (U/I/DIO + UART)</button>
+  <button id="butSavePprec" disabled>Экспорт .pprec</button>
+  <label>открыть <input id="fileOpen" type="file" accept=".ppv2,.pprec,application/octet-stream"></label>
+  <button id="butDemo">Демо</button>
+  <select id="demoSeconds" title="Длительность синтетической записи">
+    <option value="5">5 с</option>
+    <option value="60">1 мин</option>
+    <option value="300" selected>5 мин · 3 млн пар</option>
+    <option value="1800">30 мин · 18 млн пар</option>
+  </select>
+  <button id="butClear">Очистить</button>
+</div>
+<div class="row">
+  <label>преобразование <select id="speed"></select></label>
+  <label>кольцо <select id="retention">
+    <option value="10">10 с</option><option value="30">30 с</option>
+    <option value="60">1 мин</option><option value="300" selected>5 мин</option>
+    <option value="600">10 мин</option><option value="1800">30 мин</option>
+  </select></label>
+  <label>I2C, кГц <input id="clk" type="number" value="1300" min="100" max="2000" step="100"></label>
+  <label>pktcnt <input id="pktcnt" type="number" value="20" min="2" max="34" step="2"></label>
+  <label>шунт, Ом <input id="shunt" type="number" value="0.33" min="0.001" max="1000" step="0.01"></label>
+  <label>диапазон VSHUNT <select id="adcRange">
+    <option value="163.84">±163,84 мВ</option>
+    <option value="40.96">±40,96 мВ · высокое разрешение, ×4</option>
+  </select></label>
+</div>
+<div class="row">
+  <label>UART cmd <span class="mono">0x</span><input id="uartCmd" class="mono" type="text" value="3C" maxlength="2" style="width:46px;min-width:0"></label>
+  <label>формат UART-пакета <select id="uartFormat">
+    <option value="raw">payload = байты UART</option>
+    <option value="u16seq+raw">u16 seq + байты</option>
+    <option value="u32seq+raw">u32 seq + байты</option>
+    <option value="u32abs+raw">u32 abs sample + байты</option>
+  </select></label>
+  <button id="butUartJson" disabled>UART JSON</button>
+  <button id="butUartCsv" disabled>UART CSV</button>
+  <span class="hint">UART: 0x3C — adapter ID, не подтверждённый протокол прошивки. Переключение формата не меняет хранилище.</span>
+</div>
+<div class="hint" id="storageEstimate"></div>
+<div class="hint" id="calInfo"></div>
+<div class="hint" id="storageInfo"></div>
+<div class="hint">Колесо — zoom к курсору; drag — сдвиг; двойной клик — весь буфер; клик по нижней полосе обзора — центрировать.
+При агрегации линия — среднее, полупрозрачная область — min/max; узкие импульсы DIO не исчезают. <span id="progress"></span></div>
+
+<h2>Просмотр</h2>
+<div class="row">
+  <button id="butFit">Всё / автомасштаб</button>
+  <button id="butZoomIn">+</button>
+  <button id="butZoomOut">−</button>
+  <label><input id="follow" type="checkbox"> следовать за новыми данными</label>
+  <label><input id="showDio" type="checkbox" checked> DIO</label>
+  <label><input id="showRange" type="checkbox" checked> размах</label>
+  <label><input id="showPoints" type="checkbox" checked> точки</label>
+  <label><input id="showGrid" type="checkbox" checked> сетка</label>
+  <label><input id="overlay" type="checkbox"> U + I на одной шкале</label>
+  <label><input id="withAvg" type="checkbox"> средние</label>
+  <span id="curInfo" class="muted">—</span>
+</div>
+<div id="chartWrap"><canvas id="chart"></canvas></div>
+
+<h2>Метрики видимого окна</h2>
+<div class="metrics">
+  <div class="stat"><span>пар в окне</span><b id="mwPairs">—</b></div>
+  <div class="stat"><span>U min … max</span><b id="mwU">—</b></div>
+  <div class="stat"><span>I min … max</span><b id="mwI">—</b></div>
+  <div class="stat"><span>средние</span><b id="mwAvg">—</b></div>
+  <div class="stat"><span>DIO: активные биты, смены</span><b id="mwDio">—</b></div>
+  <div class="stat"><span>U во всём буфере</span><b id="maU">—</b></div>
+  <div class="stat"><span>I во всём буфере</span><b id="maI">—</b></div>
+</div>
+
+<h2>Состояние</h2>
+<div class="metrics">
+  <div class="stat"><span>пар в буфере</span><b id="stPairs">0</b></div>
+  <div class="stat"><span>получено / вытеснено</span><b id="stReceived">0 / 0</b></div>
+  <div class="stat"><span>пар/с (средняя)</span><b id="stRate">0</b></div>
+  <div class="stat"><span>длительность</span><b id="stTime">0 с</b></div>
+  <div class="stat"><span>память</span><b id="stMem">—</b></div>
+  <div class="stat"><span>ошибки кадров / устройства</span><b id="stBad">0 / 0</b></div>
+  <div class="stat"><span>оценка пропусков / кольцо</span><b id="stLoss">—</b></div>
+  <div class="stat"><span>DIO сейчас</span><b id="stDio">—</b></div>
+  <div class="stat"><span>UART пакетов / потеряно</span><b id="stUart">0 / 0</b></div>
+  <div class="stat"><span>кадр CPU</span><b id="stFrame">—</b></div>
+  <div class="stat"><span>окно</span><b id="stWindow">—</b></div>
+  <div class="stat"><span>режим</span><b id="stView">—</b></div>
+  <div class="stat"><span>источник</span><b id="stSource">живая запись</b></div>
+</div>
+
+<h2>UART-журнал <span id="uartInfo" class="muted"></span></h2>
+<div class="uart-toolbar">
+  <select id="uartMode" title="Что показывать в строках и при поиске">
+    <option value="text">text</option><option value="hex">HEX</option>
+  </select>
+  <input id="uartSearch" type="text" placeholder="поиск по пакетам" style="flex:1;min-width:180px">
+  <select id="uartSearchMode"><option value="text">в text</option><option value="hex">в HEX</option></select>
+  <button id="butUartSearch">Найти в журнале</button>
+  <button id="butUartMore" disabled>Ещё</button>
+  <button id="butUartReset">Сбросить</button>
+  <label><input id="uartAuto" type="checkbox" checked> автопрокрутка</label>
+  <span id="uartQueryStatus" class="muted"></span>
+</div>
+<div id="uartList" style="margin-top:7px"><div id="uartSpacer"></div></div>
+<div id="uartSelected">Клик по маркеру/строке — переход по времени. Привязка UART к аналоговому отсчёту приблизительная.</div>
+
+<h2>Журнал событий</h2>
+<div id="log"></div>
+
+<script id="worker-source" type="text/plain">__WORKER_SOURCE__</script>
+<script>
+const WORKER_SOURCE = document.getElementById('worker-source').textContent;
+__CORE_JS__
+</script>
+<script>
+__APP_JS__
+</script>
+</body>
+</html>

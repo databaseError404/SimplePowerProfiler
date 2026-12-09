@@ -1,0 +1,10 @@
+{
+  "name": "powerprofiler-recorder-next",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Standalone PowerProfiler viewer with bounded raw ring and incremental multiresolution summaries",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node build.mjs && node --test test/*.test.cjs"
+  }
+}
