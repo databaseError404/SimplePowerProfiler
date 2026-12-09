@@ -20,6 +20,8 @@ const state = {
   device: {},
   stats: null,
   lastFrame: null,
+  lastError: '',
+  pointerOnPlot: false,
   follow: false,
   source: 'live',
   pending: new Map(),
@@ -60,7 +62,11 @@ function log(text, cls = '') {
   while ($('log').childElementCount > 300) $('log').firstChild.remove();
   $('log').scrollTop = $('log').scrollHeight;
 }
-const logErr = (t) => log(t, 'err');
+function logErr(text) {
+  log(text, 'err');
+  state.lastError = text;
+  updateWarnings();
+}
 const fmt = (v, d = 2) => (v === null || v === undefined || !Number.isFinite(v) ? '—' : v.toFixed(d));
 const hex2 = (v) => (v & 255).toString(16).toUpperCase().padStart(2, '0');
 const int = (v) => Math.round(v || 0).toLocaleString('ru-RU');
@@ -69,7 +75,7 @@ const mib = (v) => (v / 1048576).toFixed(2) + ' МиБ';
 function waitForWorker(type, timeoutMs = 8000) {
   if (state.workerWaiters.has(type)) return Promise.reject(new Error('уже ожидается ' + type));
   return new Promise((resolve, reject) => {
-    const waiter = { resolve, timer: setTimeout(() => {
+    const waiter = { resolve, reject, timer: setTimeout(() => {
       state.workerWaiters.delete(type);
       reject(new Error('таймаут Worker: ' + type));
     }, timeoutMs) };
@@ -131,8 +137,9 @@ function onDeviceFrame(cmd, payload) {
   if (cmd === CMD.VER && p.length >= 4) {
     state.device.dev_id = p[0] | (p[1] << 8);
     state.device.ver = p[2] | (p[3] << 8);
-    $('devInfo').textContent = 'DevID 0x' + state.device.dev_id.toString(16)
-      + ', Ver 0x' + state.device.ver.toString(16);
+    const label = 'DevID 0x' + state.device.dev_id.toString(16) + ', Ver 0x' + state.device.ver.toString(16);
+    $('devInfo').textContent = $('devInfo').title = label;
+    $('butConnect').title = label;
   }
   const w = state.pending.get(cmd & 0x7F);
   if (w) {
@@ -172,7 +179,10 @@ async function connect() {
     state.reader = state.port.readable.getReader();
     state.reading = true;
     $('butConnect').textContent = 'Отключить';
-    $('butStart').disabled = state.hardwareStopUnconfirmed;
+    $('devInfo').textContent = $('devInfo').title = 'порт открыт';
+    $('devInfo').hidden = false;
+    state.lastError = '';
+    updateCaptureControls();
     log('порт открыт');
     readLoop();
     await sendCmd(new Uint8Array([0, CMD.VER]), CMD.VER);
@@ -185,7 +195,8 @@ async function connect() {
       const stopped = await sendCmd(new Uint8Array([1, CMD.CFG, 0]), CMD.CFG, 1500, 1);
       if (stopped && !(stopped.cmd & CMD.ERR_FLAG)) {
         state.hardwareStopUnconfirmed = false;
-        $('butStart').disabled = false;
+        state.lastError = '';
+        updateCaptureControls();
         log('прибор подтвердил остановку после переподключения; можно начинать измерение');
       } else {
         logErr('прибор не подтвердил остановку; запуск измерения заблокирован');
@@ -221,7 +232,9 @@ async function disconnect() {
     if (state.port) await state.port.close();
     state.port = null;
     $('butConnect').textContent = 'Подключить';
-    $('butStart').disabled = true;
+    $('butConnect').title = '';
+    $('devInfo').hidden = true;
+    updateCaptureControls();
     log('порт закрыт');
   } catch (e) {
     logErr('закрытие: ' + e);
@@ -252,7 +265,7 @@ function capacityForConfig() {
 }
 
 async function startRecording() {
-  if (state.opening) { logErr('��������� �������� �����'); return; }
+  if (state.opening || state.demoRunning) return;
   if (!state.port || state.starting || state.recording || state.stopping) return;
   if (state.hardwareStopUnconfirmed) { logErr('сначала переподключите прибор и подтвердите остановку'); return; }
   readConfig();
@@ -260,10 +273,15 @@ async function startRecording() {
     logErr('pktcnt: чётное число 2…34');
     return;
   }
-  if (state.stats?.pairs && !confirm('Начать новое измерение? Текущий буфер будет заменён.')) return;
+  if ((state.stats?.pairs || state.stats?.uartPackets) && !confirm('Начать новое измерение? Текущий буфер будет заменён.')) return;
   state.starting = true;
-  $('butStart').disabled = true;
-  setConfigDisabled(true);
+  state.source = 'live';
+  state.stats = null;
+  state.lastError = '';
+  $('stSource').textContent = 'живое измерение';
+  resetUartView();
+  clearSample();
+  updateCaptureControls();
   const capacity = capacityForConfig();
   try {
     const ready = waitForWorker('ready');
@@ -283,13 +301,7 @@ async function startRecording() {
     if (resp.cmd & CMD.ERR_FLAG) throw new Error('прибор отверг CFG (50 мкс требует clk ≥ 1400)');
     worker.postMessage({ type: 'start' });
     state.recording = true;
-    state.source = 'live';
-    state.follow = false;
-    $('follow').checked = false;
-    $('butStop').disabled = false;
-    $('butSave').disabled = true;
-    $('butSavePprec').disabled = true;
-    $('stSource').textContent = 'живое измерение';
+    setFollow(false);
     state.statusTimer = setInterval(() => {
       if (state.recording) sendCmd(new Uint8Array([0, CMD.STA]), CMD.STA, 900, 0);
     }, 2000);
@@ -299,14 +311,9 @@ async function startRecording() {
     logErr('старт: ' + e.message);
     worker.postMessage({ type: 'finish' });
     if (state.recording) await stopRecording(true);
-    $('butStart').disabled = !state.port;
-    setConfigDisabled(false);
   } finally {
     state.starting = false;
-    if (!state.recording && !state.stopping) {
-      $('butStart').disabled = !state.port || state.hardwareStopUnconfirmed;
-      setConfigDisabled(false);
-    }
+    updateCaptureControls();
   }
 }
 
@@ -314,8 +321,7 @@ async function stopRecording(silent = false) {
   if (!state.recording || state.stopping || state.starting) return;
   state.stopping = true;
   state.stopAcknowledged = true;
-  $('butStop').disabled = true;
-  $('butStart').disabled = true;
+  updateCaptureControls();
   clearInterval(state.statusTimer);
   try {
     const reply = await sendCmd(new Uint8Array([1, CMD.CFG, 0]), CMD.CFG, 1500, 2);
@@ -329,43 +335,94 @@ async function stopRecording(silent = false) {
       state.hardwareStopUnconfirmed = true;
       logErr('буфер зафиксирован, но прибор не подтвердил остановку. Переподключите прибор.');
     } else if (!silent) log('измерение остановлено и зафиксировано');
-    $('butSave').disabled = !(state.stats && state.stats.pairs);
-    $('butSavePprec').disabled = !(state.stats && state.stats.pairs);
   } catch (e) {
     logErr('остановка: ' + e.message);
   } finally {
     state.stopping = false;
-    $('butStart').disabled = !state.port || state.hardwareStopUnconfirmed;
-    $('butStop').disabled = true;
-    setConfigDisabled(false);
+    updateCaptureControls();
   }
 }
 
 // ---------------------------------------------------------------- stats/frames
+function updateWarnings() {
+  const s = state.stats;
+  const messages = [];
+  if (state.lastError) messages.push(state.lastError);
+  else if (state.hardwareStopUnconfirmed) messages.push('Прибор не подтвердил остановку');
+  if (s?.badFrames || s?.deviceErrors || s?.counters?.i2cErrors) messages.push('Ошибки кадров / прибора');
+  if (s?.seqLost || s?.uartDroppedPackets || s?.counters?.blocksDropped || s?.counters?.readsLostRing) {
+    messages.push('Потери данных');
+  } else if (s?.loss?.missingPairsUpperBound) messages.push('Возможны пропуски');
+  const text = messages.join(' · ');
+  const alert = $('statusAlert');
+  if (alert.textContent !== text) alert.textContent = alert.title = text;
+  alert.hidden = !text;
+}
+
+function updateCaptureControls() {
+  const { port, stats, recording, starting, stopping, opening, demoRunning, hardwareStopUnconfirmed, source } = state;
+  const replacing = starting || opening || demoRunning;
+  const locked = replacing || recording || stopping;
+  $('butStart').hidden = recording || stopping;
+  $('butStart').disabled = !port || locked || hardwareStopUnconfirmed;
+  $('butStop').hidden = !recording && !stopping;
+  $('butStop').disabled = starting || stopping;
+  $('butOpen').disabled = $('butDemo').disabled = $('butClear').disabled = locked;
+  $('butSave').disabled = $('butSavePprec').disabled = replacing || stopping || !stats?.pairs;
+  $('butUartJson').disabled = $('butUartCsv').disabled = replacing || stopping || !stats?.uartPackets;
+  $('emptyChart').hidden = locked || !!stats?.pairs;
+  setConfigDisabled(locked);
+
+  const status = $('runStatus');
+  const [mode, text] = stopping ? ['busy', 'Остановка']
+    : recording ? ['active', 'Запись']
+    : starting ? ['busy', 'Запуск']
+    : opening ? ['busy', 'Открытие']
+    : demoRunning ? ['busy', 'Подготовка демо']
+    : source === 'demo' ? ['ready', 'Демо']
+    : source === 'file' ? ['ready', 'Файл']
+    : stats?.pairs ? ['ready', 'Записано']
+    : port ? ['ready', 'Готов'] : ['idle', 'Ожидание'];
+  if (status.textContent !== text) {
+    status.dataset.state = mode;
+    status.textContent = text;
+  }
+  $('captureInfo').textContent = stats?.pairs && !replacing
+    ? int(captureRate(stats)) + ' пар/с · ' + fmt(captureDuration(stats), 1).replace('.', ',') + ' с'
+    : 'Нет данных';
+  updateWarnings();
+}
+
+function captureRate(s) {
+  return state.source === 'live' ? s.pairsPerSecond : s.pairs ? pps() : 0;
+}
+
+function captureDuration(s) {
+  return state.source === 'live' ? s.elapsedSeconds : s.pairs / pps();
+}
+
 function renderStats(s) {
   if (!s) return;
   state.stats = s;
   $('stPairs').textContent = int(s.pairs);
   $('stReceived').textContent = int(s.received) + ' / ' + int(s.evicted);
-  $('stRate').textContent = int(s.pairsPerSecond);
-  $('stTime').textContent = s.elapsedSeconds.toFixed(1) + ' с';
+  $('stRate').textContent = int(captureRate(s));
+  $('stTime').textContent = fmt(captureDuration(s), 1) + ' с';
   $('stMem').textContent = mib(s.storage.totalBytes) + ' (raw ' + mib(s.storage.rawBytes)
     + ' + LOD ' + (s.storage.summaryBytes / 1024).toFixed(0) + ' КиБ)';
   $('stBad').textContent = s.badFrames + ' / ' + s.deviceErrors;
   $('stUart').textContent = int(s.uartPackets) + ' / ' + int(s.uartDroppedPackets);
   $('stDio').textContent = s.lastDio === null ? '—' : '0x' + hex2(s.lastDio)
     + '  ' + (s.lastDio & 255).toString(2).padStart(8, '0');
-  if (s.loss) {
-    $('stLoss').textContent = '≤ ' + int(s.loss.missingPairsUpperBound) + ' (FIFO ' + int(s.loss.blocksDropped) + ')';
-  } else if (s.counters) {
-    $('stLoss').textContent = 'кольцо ' + int(s.counters.readsLostRing) + ', I2C ' + int(s.counters.i2cErrors);
-  } else $('stLoss').textContent = 'нет данных';
-  if (state.source !== 'file') {
-    $('butSave').disabled = s.pairs === 0;
-    $('butSavePprec').disabled = s.pairs === 0;
-    $('butUartJson').disabled = !s.uartPackets;
-    $('butUartCsv').disabled = !s.uartPackets;
-  }
+  const losses = [];
+  if (s.loss) losses.push('оценка ≤ ' + int(s.loss.missingPairsUpperBound) + ' пар');
+  if (s.counters?.blocksDropped != null) losses.push('FIFO ' + int(s.counters.blocksDropped));
+  if (s.counters?.readsLostRing != null) losses.push('кольцо ' + int(s.counters.readsLostRing));
+  if (s.counters?.i2cErrors != null) losses.push('I2C ' + int(s.counters.i2cErrors));
+  if (s.seqLost) losses.push('seq ' + int(s.seqLost));
+  $('stLoss').textContent = losses.join(' · ') || 'нет данных';
+  updateUartCount(s.uartPackets, s.uartDroppedPackets);
+  updateCaptureControls();
 }
 
 function drawFrame(m) {
@@ -382,8 +439,20 @@ function drawFrame(m) {
     + (s.raw ? 'raw' : 'LOD ' + s.level) + ' · ' + s.step.toFixed(2) + ' пар/px';
   $('stWindow').textContent = (s.from / pps()).toFixed(3)
     + '…' + (s.to / pps()).toFixed(3) + ' с · ' + int(s.to - s.from) + ' пар' + (s.autoAll ? ' · весь буфер' : '');
-  $('stView').textContent = s.dots ? 'точки отсчётов' : (s.exact ? 'точный уровень' : 'min/max envelope');
-  if ($('follow').checked !== s.follow) $('follow').checked = s.follow;
+  $('stView').textContent = s.dots ? 'точки отсчётов' : (s.exact ? 'точный уровень' : 'min/max');
+}
+
+function displaySample(sample) {
+  $('curT').textContent = 't ' + (sample ? fmt(sample.timeSeconds, 4) + ' с' : '—');
+  $('curI').textContent = 'I ' + (sample ? fmt(sample.i_mA, 4) + ' мА' : '—');
+  $('curU').textContent = 'U ' + (sample ? fmt(sample.u_mV, 2) + ' мВ' : '—');
+  $('curDio').textContent = 'DIO ' + (sample ? '0x' + hex2(sample.dio) : '—');
+  $('curT').title = sample ? 'Пара ' + int(sample.pair) : '';
+}
+
+function clearSample() {
+  state.pointerOnPlot = false;
+  displaySample(null);
 }
 
 function pps() {
@@ -400,7 +469,7 @@ function renderMetrics(m) {
   $('mwPairs').textContent = int(w.pairs);
   $('mwU').textContent = w.minU === null ? '—' : fmt(w.minU * kU, 1) + ' … ' + fmt(w.maxU * kU, 1) + ' мВ';
   $('mwI').textContent = w.minI === null ? '—' : fmt(w.minI * kI, 4) + ' … ' + fmt(w.maxI * kI, 4) + ' мА';
-  $('mwAvg').textContent = w.avgU === null ? 'по кнопке' : fmt(w.avgU * kU, 1) + ' мВ / ' + fmt(w.avgI * kI, 4) + ' мА';
+  $('mwAvg').textContent = w.avgU === null ? '—' : fmt(w.avgU * kU, 1) + ' мВ / ' + fmt(w.avgI * kI, 4) + ' мА';
   $('mwDio').textContent = '0x' + hex2(w.dioOr) + ', смен ' + int(w.dioChanges);
   const a = m.all;
   $('maU').textContent = a.minU === null ? '—' : fmt(a.minU * kU, 1) + ' … ' + fmt(a.maxU * kU, 1) + ' мВ';
@@ -408,6 +477,37 @@ function renderMetrics(m) {
 }
 
 // ---------------------------------------------------------------- UART UI
+function setUartOpen(open) {
+  $('uartPanel').hidden = !open;
+  const toggle = $('butUartToggle');
+  toggle.setAttribute('aria-expanded', String(open));
+  toggle.setAttribute('aria-label', open ? 'Скрыть панель UART' : 'Показать панель UART');
+  if (open) renderUartList($('uartAuto').checked && !state.uartQueryActive && !state.selectedUart);
+}
+
+function updateUartCount(packets, dropped) {
+  const count = $('uartCount');
+  count.textContent = int(packets);
+  count.hidden = !packets;
+  $('uartInfo').textContent = 'пакетов ' + int(packets) + (dropped ? ', потеряно ' + int(dropped) : '');
+}
+
+function resetUartView() {
+  state.uartRecent = [];
+  state.uartItems = state.uartRecent;
+  state.uartQueryActive = false;
+  state.uartQueryText = '';
+  state.uartNext = 0;
+  state.selectedUart = null;
+  $('uartSearch').value = '';
+  $('uartSelected').hidden = true;
+  $('uartSelected').textContent = $('uartQueryStatus').textContent = '';
+  $('butUartMore').disabled = $('butUartMore').hidden = true;
+  $('uartList').scrollTop = 0;
+  updateUartCount(0, 0);
+  renderUartList(false);
+}
+
 function appendUartBatch(m) {
   const all = new Uint8Array(m.buffer);
   for (const it of m.items) {
@@ -431,27 +531,29 @@ function appendUartBatch(m) {
     state.uartItems = state.uartRecent;
     renderUartList($('uartAuto').checked);
   }
-  $('uartInfo').textContent = 'пакетов ' + int(m.totalPackets)
-    + (m.droppedPackets ? ', потеряно ' + int(m.droppedPackets) : '');
+  updateUartCount(m.totalPackets, m.droppedPackets);
 }
 
 function renderUartList(stickBottom = false) {
+  if ($('uartPanel').hidden) return;
   const list = $('uartList');
   const spacer = $('uartSpacer');
+  const active = document.activeElement;
+  const focusIndex = spacer.contains(active) ? active.dataset.index : null;
   const rowH = 27;
   spacer.style.height = Math.max(1, state.uartItems.length * rowH) + 'px';
   if (stickBottom) list.scrollTop = list.scrollHeight;
   const visible = Math.ceil(list.clientHeight / rowH) + 2;
   const start = Math.max(0, Math.floor(list.scrollTop / rowH) - 1);
   const end = Math.min(state.uartItems.length, start + visible + 2);
-  // Remove old rows, keep the spacer.
-  for (const el of [...list.children]) if (el !== spacer) el.remove();
   spacer.textContent = '';
   for (let k = start; k < end; k++) {
     const it = state.uartItems[k];
     const row = document.createElement('button');
     row.type = 'button';
-    row.className = 'uart-row' + (state.selectedUart === it ? ' selected' : '');
+    const selected = state.selectedUart === it;
+    row.className = 'uart-row' + (selected ? ' selected' : '');
+    row.setAttribute('aria-pressed', String(selected));
     row.style.top = (k * rowH) + 'px';
     row.dataset.index = String(k);
     const time = document.createElement('span');
@@ -466,6 +568,7 @@ function renderUartList(stickBottom = false) {
     len.textContent = String(it.len);
     row.append(time, preview, len);
     spacer.appendChild(row);
+    if (row.dataset.index === focusIndex) row.focus({ preventScroll: true });
   }
   if (!state.uartItems.length) {
     const empty = document.createElement('div');
@@ -479,36 +582,41 @@ function selectUart(index) {
   const it = state.uartItems[index];
   if (!it) return;
   state.selectedUart = it;
-  $('uartSelected').textContent = 't=' + it.t.toFixed(6) + ' с · abs=' + int(it.abs)
-    + ' · ' + it.len + ' байт' + (it.flags ? ' · flags=0x' + hex2(it.flags) : '') + '\n'
-    + it.fullText + '\nHEX: ' + it.fullHex;
+  const s = state.stats;
+  const range = s && it.abs >= s.absoluteStart && it.abs < s.absoluteEnd ? rangeCenteredAt(it.abs) : null;
+  const detail = $('uartSelected');
+  detail.textContent = 't=' + it.t.toFixed(6) + ' с · отсчёт ' + int(it.abs) + ' · ' + it.len + ' Б'
+    + (it.flags ? ' · flags=0x' + hex2(it.flags) : '')
+    + (s && !range ? '\nАналоговый отсчёт вне буфера' : '')
+    + '\n' + it.fullText.trimEnd() + '\nHEX: ' + it.fullHex.replace(/([0-9a-f]{2})(?=[0-9a-f])/gi, '$1 ');
+  detail.hidden = false;
+  detail.scrollTop = 0;
   renderUartList(false);
-  const p = pps();
-  const st = state.stats;
-  const min = st ? st.absoluteStart : 0;
-  const max = st ? st.absoluteEnd : it.abs + p;
-  const oldSpan = state.lastFrame && !state.lastFrame.autoAll
-    ? state.lastFrame.to - state.lastFrame.from : Math.round(p * 0.5);
-  const span = Math.max(8, Math.min(oldSpan, max - min || oldSpan));
-  let from = it.abs - span / 2;
-  from = Math.max(min, Math.min(from, max - span));
-  state.follow = false;
-  $('follow').checked = false;
-  worker.postMessage({ type: 'viewport', follow: false, autoAll: false, setRange: [from, from + span] });
+  if (range) setFollow(false);
+  queueViewport({ view: { selectedUartAbs: it.abs }, ...(range ? { follow: false, setRange: range } : {}) });
 }
 
 function runUartQuery(fromLogical = 0) {
   const query = $('uartSearch').value;
+  const mode = $('uartSearchMode').value;
+  if (query !== state.uartQueryText || mode !== state.uartQueryMode) fromLogical = 0;
   state.uartQueryText = query;
-  state.uartQueryMode = $('uartSearchMode').value;
+  state.uartQueryMode = mode;
+  $('butUartMore').disabled = $('butUartMore').hidden = true;
   if (!query) {
     state.uartQueryActive = false;
     state.uartItems = state.uartRecent;
+    state.uartNext = 0;
     $('uartQueryStatus').textContent = '';
-    renderUartList(true);
+    renderUartList($('uartAuto').checked);
     return;
   }
+  if (!fromLogical) {
+    state.uartItems = [];
+    $('uartList').scrollTop = 0;
+  }
   state.uartQueryActive = true;
+  $('uartQueryStatus').textContent = 'Поиск…';
   worker.postMessage({
     type: 'uart-query',
     query,
@@ -519,17 +627,7 @@ function runUartQuery(fromLogical = 0) {
 }
 
 function showUartQuery(m) {
-  if (m.fromLogical === undefined) {
-    // no-op; worker echoes via nextLogical below
-  }
-  const existing = m.query === state.uartQueryText && m.mode === state.uartQueryMode;
-  if (!existing) return;
-  const requestFrom = m.nextLogical - m.scanned;
-  if (requestFrom > 0 && state.uartItems !== state.uartRecent) {
-    // append next page
-  } else {
-    state.uartItems = [];
-  }
+  if (!state.uartQueryActive || m.query !== state.uartQueryText || m.mode !== state.uartQueryMode) return;
   for (const it of m.items) {
     state.uartItems.push({
       logical: it.logical,
@@ -539,14 +637,14 @@ function showUartQuery(m) {
       flags: it.flags,
       text: it.text,
       hex: it.hex,
-      fullText: it.text,
-      fullHex: it.hex,
+      fullText: it.fullText,
+      fullHex: it.fullHex,
     });
   }
   state.uartNext = m.nextLogical;
-  $('butUartMore').disabled = m.nextLogical >= m.total;
-  $('uartQueryStatus').textContent = 'найдено в просмотренном: ' + m.matched + '; пакетов: '
-    + m.scanned + '; следующий logical=' + m.nextLogical + ' / ' + m.total;
+  $('butUartMore').disabled = $('butUartMore').hidden = m.nextLogical >= m.total;
+  $('uartQueryStatus').textContent = 'Найдено: ' + int(state.uartItems.length)
+    + ' · просмотрено ' + int(m.nextLogical) + ' из ' + int(m.total);
   renderUartList(false);
 }
 
@@ -568,14 +666,15 @@ function queueViewport(msg) {
 
 function viewState() {
   return {
-    width: Math.max(200, Math.round(canvas.clientWidth)),
-    height: Math.max(180, Math.round(canvas.clientHeight)),
+    width: Math.max(1, canvas.clientWidth),
+    height: Math.max(1, canvas.clientHeight),
     dpr: window.devicePixelRatio || 1,
     showDio: $('showDio').checked,
     showPoints: $('showPoints').checked,
     showRange: $('showRange').checked,
     showGrid: $('showGrid').checked,
     overlay: $('overlay').checked,
+    selectedUartAbs: state.selectedUart?.abs ?? null,
   };
 }
 
@@ -583,80 +682,119 @@ function pushView(extra = {}) {
   worker.postMessage({ type: 'viewport', view: viewState(), ...extra });
 }
 
+function setFollow(follow) {
+  state.follow = follow;
+  $('follow').checked = follow;
+}
+
 function fitView() {
-  state.follow = false;
-  $('follow').checked = false;
-  queueViewport({ fit: true, follow: false });
+  setFollow(false);
+  queueViewport({ fit: true });
+}
+
+function zoomView(factor, x, width) {
+  if (!state.stats?.pairs) return;
+  queueViewport({ zoomAt: { x, width, factor }, autoAll: false, follow: state.follow });
+}
+
+function rangeCenteredAt(abs) {
+  const s = state.stats;
+  if (!s?.pairs) return null;
+  const { absoluteStart: start, absoluteEnd: end } = s;
+  const f = state.lastFrame;
+  const oldSpan = f && !f.autoAll ? f.to - f.from : Math.round(pps() * 0.5);
+  const span = Math.min(end - start, Math.max(8, oldSpan));
+  const from = Math.max(start, Math.min(abs - span / 2, end - span));
+  return [from, from + span];
+}
+
+function requestMetrics() {
+  worker.postMessage({ type: 'metrics', withAvg: $('withAvg').checked });
 }
 
 function initChart() {
   const resize = () => {
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr));
-    canvas.height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    const width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+    const height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     pushView();
   };
+  new ResizeObserver(resize).observe($('chartWrap'));
   window.addEventListener('resize', resize);
   resize();
 
+  // Use the area of the frame actually displayed, including when a dock resize
+  // has scaled the last bitmap and the new worker frame is still in flight.
+  const pointAt = (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const layout = state.lastFrame?.layout;
+    const scaleX = (layout?.width ?? rect.width) / Math.max(1, rect.width);
+    const scaleY = (layout?.height ?? rect.height) / Math.max(1, rect.height);
+    const x = (e.clientX - rect.left) * scaleX - (layout?.plotLeft ?? 0);
+    const y = (e.clientY - rect.top) * scaleY;
+    const width = layout?.plotWidth ?? rect.width;
+    const inPlotX = x >= 0 && x <= width;
+    return {
+      x, y, width, scaleX,
+      signal: inPlotX && y >= 0 && y < (layout?.axisTop ?? rect.height),
+      overview: inPlotX && y >= (layout?.overviewTop ?? Infinity) && y < (layout?.height ?? rect.height),
+    };
+  };
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
-    const rect = canvas.getBoundingClientRect();
+    const { x, width } = pointAt(e);
     const factor = e.deltaY < 0 ? 1.3 : 1 / 1.3;
-    if (factor < 1 && $('follow').checked) { state.follow = false; $('follow').checked = false; }
-    queueViewport({
-      zoomAt: { x: e.clientX - rect.left, width: rect.width, factor },
-      autoAll: false,
-      follow: state.follow,
-    });
+    if (factor < 1) setFollow(false);
+    zoomView(factor, x, width);
   }, { passive: false });
 
   let drag = null;
   let lastSample = 0;
   canvas.addEventListener('pointerdown', (e) => {
-    drag = { x: e.clientX, moved: 0 };
+    if (!e.isPrimary || e.button !== 0) return;
+    drag = { x: e.clientX, y: e.clientY, pan: pointAt(e).signal, moved: false };
     canvas.setPointerCapture(e.pointerId);
   });
   canvas.addEventListener('pointermove', (e) => {
-    const rect = canvas.getBoundingClientRect();
+    if (!e.isPrimary) return;
+    const { x, width, scaleX, signal } = pointAt(e);
     if (drag) {
       const dx = e.clientX - drag.x;
-      drag.x = e.clientX;
-      drag.moved += Math.abs(dx);
-      if (drag.moved > 3 && dx) {
-        state.follow = false;
-        $('follow').checked = false;
-        queueViewport({ panByPixels: { dx, width: rect.width }, autoAll: false, follow: false });
+      drag.moved ||= Math.abs(dx) > 3 || Math.abs(e.clientY - drag.y) > 3;
+      if (drag.moved && drag.pan && dx && state.stats?.pairs) {
+        drag.x = e.clientX;
+        setFollow(false);
+        queueViewport({ panByPixels: { dx: dx * scaleX, width }, autoAll: false, follow: false });
       }
     }
     const now = performance.now();
-    if (now - lastSample > 35) {
-      lastSample = now;
-      worker.postMessage({ type: 'sample', x: e.clientX - rect.left, width: rect.width });
-    }
+    if (signal && state.stats?.pairs) {
+      state.pointerOnPlot = true;
+      if (now - lastSample > 35) {
+        lastSample = now;
+        worker.postMessage({ type: 'sample', x, width });
+      }
+    } else if (state.pointerOnPlot) clearSample();
   });
   canvas.addEventListener('pointerup', (e) => {
-    const moved = drag ? drag.moved : 0;
-    const rect = canvas.getBoundingClientRect();
+    if (!e.isPrimary || !drag) return;
+    const click = !drag.moved;
     drag = null;
-    // Нижняя полоса — обзор: клик центрирует окно в выбранной точке всей записи.
-    if (moved <= 3 && e.clientY - rect.top > rect.height * 0.89 && state.stats) {
-      const f = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      const start = state.stats.absoluteStart;
-      const end = Math.max(start + 1, state.stats.absoluteEnd);
-      const span = state.lastFrame && !state.lastFrame.autoAll
-        ? state.lastFrame.to - state.lastFrame.from : Math.round(pps() * 0.5);
-      let from = start + f * (end - start) - span / 2;
-      from = Math.max(start, Math.min(from, end - span));
-      state.follow = false;
-      $('follow').checked = false;
-      queueViewport({ autoAll: false, follow: false, setRange: [from, from + span] });
-    } else if (moved <= 3) {
-      worker.postMessage({ type: 'metrics', withAvg: $('withAvg').checked });
-    }
+    if (!click) return;
+    const { x, width, overview, signal } = pointAt(e);
+    if (overview && state.stats?.pairs) {
+      const { absoluteStart, absoluteEnd } = state.stats;
+      const setRange = rangeCenteredAt(absoluteStart + (x / width) * (absoluteEnd - absoluteStart));
+      setFollow(false);
+      queueViewport({ follow: false, setRange });
+    } else if (signal) requestMetrics();
   });
+  canvas.addEventListener('lostpointercapture', () => { drag = null; });
+  canvas.addEventListener('pointercancel', clearSample);
   canvas.addEventListener('dblclick', fitView);
-  canvas.addEventListener('pointerleave', () => { $('curInfo').textContent = 'курсор вне графика'; });
+  canvas.addEventListener('pointerleave', clearSample);
 }
 
 // ---------------------------------------------------------------- files
@@ -676,8 +814,10 @@ function stamp() {
 }
 
 async function openFile(file) {
-  if (state.opening) return;
+  if (state.opening || state.demoRunning || state.recording || state.starting || state.stopping) return;
   state.opening = true;
+  state.lastError = '';
+  updateCaptureControls();
   try {
     $('progress').textContent = 'чтение ' + file.name + '…';
     const buf = await file.arrayBuffer();
@@ -685,11 +825,25 @@ async function openFile(file) {
     worker.postMessage({ type: 'open-pprec', buffer: buf }, [buf]);
     await opened;
   } catch (e) {
-    logErr('открытие: ' + e.message);
+    if (state.lastError !== e.message) logErr('открытие: ' + e.message);
     $('progress').textContent = '';
   } finally {
     state.opening = false;
+    updateCaptureControls();
   }
+}
+
+function startDemo(seconds) {
+  if (state.recording || state.starting || state.stopping || state.demoRunning || state.opening) return;
+  state.demoRunning = true;
+  state.stats = null;
+  state.lastError = '';
+  resetUartView();
+  clearSample();
+  setFollow(false);
+  $('progress').textContent = 'Демо…';
+  updateCaptureControls();
+  worker.postMessage({ type: 'demo', seconds, rate: 10000 });
 }
 
 // ---------------------------------------------------------------- worker messages
@@ -703,10 +857,12 @@ worker.onmessage = (ev) => {
       state.calib = C.defaultCalibration(state.cfg.shuntOhm, state.cfg.shuntRangeMv);
       $('storageInfo').textContent = 'буфер ' + int(m.capacity) + ' пар · ' + mib(m.storage.totalBytes)
         + ' (raw ' + mib(m.storage.rawBytes) + ' + summaries ' + (m.storage.summaryBytes / 1024).toFixed(0) + ' КиБ)';
+      requestMetrics();
       break;
     }
     case 'started':
       state.recording = true;
+      updateCaptureControls();
       log('Worker начал приём');
       break;
     case 'stats':
@@ -719,11 +875,7 @@ worker.onmessage = (ev) => {
       renderMetrics(m);
       break;
     case 'sample':
-      if (m.sample) {
-        $('curInfo').textContent = 'пара ' + int(m.sample.pair) + ' · ' + m.sample.timeSeconds.toFixed(4)
-          + ' с · U ' + fmt(m.sample.u_mV, 2) + ' мВ · I ' + fmt(m.sample.i_mA, 4)
-          + ' мА · DIO 0x' + hex2(m.sample.dio);
-      }
+      if (state.pointerOnPlot) displaySample(m.sample);
       break;
     case 'frame-cmd':
       onDeviceFrame(m.cmd, m.payload);
@@ -739,12 +891,18 @@ worker.onmessage = (ev) => {
         : (m.kind === 'ppview2' ? 'ppv2' : (m.kind === 'uart-json' ? 'json' : 'csv'));
       const uartKind = m.kind === 'uart-json' || m.kind === 'uart-csv';
       downloadBlob(m.blob, 'pp-' + stamp() + (uartKind ? '-uart' : '') + '.' + ext);
-      log('сохранено: ' + (m.pairs !== undefined ? int(m.pairs) + ' пар' : '')
-        + (m.packets !== undefined ? ', ' + int(m.packets) + ' UART-пакетов' : ''));
+      const saved = [];
+      if (m.pairs !== undefined) saved.push(int(m.pairs) + ' пар');
+      if (m.packets !== undefined) saved.push(int(m.packets) + ' UART-пакетов');
+      log('сохранено: ' + saved.join(', '));
       break;
     }
     case 'opened': {
       state.source = 'file';
+      state.stats = null;
+      resetUartView();
+      clearSample();
+      setFollow(false);
       state.calib = m.header.calib || state.calib;
       if (m.header.cfg && m.header.cfg.time_us) {
         state.cfg.timeUs = m.header.cfg.time_us;
@@ -763,8 +921,8 @@ worker.onmessage = (ev) => {
       }
       $('stSource').textContent = 'файл';
       $('progress').textContent = '';
-      $('butSave').disabled = m.length === 0;
-      $('butSavePprec').disabled = m.length === 0;
+      requestMetrics();
+      worker.postMessage({ type: 'poll' });
       log('запись открыта: ' + int(m.length) + ' пар, ' + (m.header.cfg?.pairs_per_s || '?') + ' пар/с');
       break;
     }
@@ -775,7 +933,7 @@ worker.onmessage = (ev) => {
       break;
     case 'demo-ready':
       state.demoRunning = false;
-      state.source = 'file';
+      state.source = 'demo';
       state.cfg.timeUs = 50;
       state.cfg.clkKhz = 1500;
       state.cfg.pairsPerSecond = 10000;
@@ -783,24 +941,27 @@ worker.onmessage = (ev) => {
       $('clk').value = '1500';
       $('stSource').textContent = 'демо';
       $('progress').textContent = '';
-      $('butSave').disabled = false;
-      $('butSavePprec').disabled = false;
-      $('butDemo').disabled = false;
+      requestMetrics();
+      updateCaptureControls();
       log('демо готово: ' + int(m.length) + ' пар, UART ' + int(m.uartPackets));
       break;
     case 'finished':
       state.recording = false;
+      updateCaptureControls();
       log('запись зафиксирована: ' + int(m.stats.pairs) + ' пар');
       break;
     case 'reset-ok':
       state.stats = null;
-      $('stPairs').textContent = '0';
-      $('butSave').disabled = true;
-      $('butSavePprec').disabled = true;
+      resetUartView();
+      clearSample();
+      setFollow(false);
+      requestMetrics();
+      updateCaptureControls();
       $('storageInfo').textContent = 'буфер ' + int(m.capacity) + ' пар · ' + mib(m.storage.totalBytes);
       break;
     case 'event':
-      if (m.eventType !== 'misalign') log('событие ' + m.eventType + ': ' + JSON.stringify(m.data));
+      if (m.eventType === 'device_error') logErr('Ошибка прибора: ' + JSON.stringify(m.data));
+      else if (m.eventType !== 'misalign') log('событие ' + m.eventType + ': ' + JSON.stringify(m.data));
       break;
     case 'fatal':
     case 'error':
@@ -808,7 +969,8 @@ worker.onmessage = (ev) => {
       rejectWorkerWaiters(new Error(m.message || 'worker error'));
       if (state.demoRunning) {
         state.demoRunning = false;
-        $('butDemo').disabled = false;
+        $('progress').textContent = '';
+        updateCaptureControls();
       }
       break;
     default:
@@ -830,8 +992,49 @@ function updateStorageEstimate() {
   updateCalibrationInfo();
   const cap = capacityForConfig();
   const est = C.estimateStorage(cap);
-  $('storageEstimate').textContent = '≈ ' + int(est.capacity) + ' пар = ' + mib(est.totalBytes)
-    + ' (7 Б/пара; при 10k пар/с и 5 мин ≈ 21 МиБ)';
+  $('storageEstimate').textContent = 'Оценка памяти: ' + int(est.capacity) + ' пар, ' + mib(est.totalBytes)
+    + ' (7 Б на пару + сводные блоки).';
+}
+
+function initPanels() {
+  const menus = [$('fileMenu'), $('viewMenu')];
+  document.addEventListener('pointerdown', (e) => {
+    for (const menu of menus) if (menu.open && !menu.contains(e.target)) menu.open = false;
+  });
+  for (const menu of menus) menu.addEventListener('toggle', () => {
+    if (menu.open) for (const other of menus) if (other !== menu) other.open = false;
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+    const menu = menus.find((item) => item.open);
+    if (menu) closeMenu(menu);
+  });
+
+  const settings = $('settingsDialog');
+  const stats = $('statsDialog');
+  $('butSettings').addEventListener('click', () => settings.showModal());
+  $('butCloseSettings').addEventListener('click', () => settings.close());
+  const showStats = () => { stats.showModal(); requestMetrics(); };
+  $('butStats').addEventListener('click', showStats);
+  $('statusAlert').addEventListener('click', showStats);
+  $('butCloseStats').addEventListener('click', () => stats.close());
+  stats.addEventListener('close', () => {
+    state.lastError = '';
+    updateWarnings();
+    if (document.activeElement === document.body) $('butStats').focus();
+  });
+
+  $('butUartToggle').addEventListener('click', () => setUartOpen($('uartPanel').hidden));
+  $('butCloseUart').addEventListener('click', () => {
+    setUartOpen(false);
+    $('butUartToggle').focus();
+  });
+  new ResizeObserver(() => renderUartList(false)).observe($('uartList'));
+}
+
+function closeMenu(menu) {
+  menu.open = false;
+  menu.querySelector('summary').focus();
 }
 
 function init() {
@@ -852,60 +1055,55 @@ function init() {
   $('butConnect').addEventListener('click', () => (state.port ? disconnect() : connect()));
   $('butStart').addEventListener('click', startRecording);
   $('butStop').addEventListener('click', () => stopRecording(false));
+  const fileMenu = $('fileMenu');
+  const demo = (seconds) => {
+    if ((state.stats?.pairs || state.stats?.uartPackets) && !confirm('Заменить текущий буфер синтетическим демо?')) return;
+    startDemo(seconds);
+  };
+  $('butQuickDemo').addEventListener('click', () => demo(5));
   $('butDemo').addEventListener('click', () => {
-    if (state.recording || state.starting || state.stopping || state.demoRunning || state.opening) {
-      logErr('сначала остановите измерение/дождитесь демо');
-      return;
-    }
-    if (state.stats?.pairs && !confirm('Заменить текущий буфер синтетическим демо?')) return;
-    state.demoRunning = true;
-    $('butDemo').disabled = true;
-    worker.postMessage({ type: 'demo', seconds: Number($('demoSeconds').value), rate: 10000 });
+    closeMenu(fileMenu);
+    demo(Number($('demoSeconds').value));
   });
   $('butClear').addEventListener('click', () => {
-    if (state.recording || state.starting || state.stopping || state.opening) { logErr('сначала остановите измерение/дождитесь открытия'); return; }
-    if (state.stats?.pairs && !confirm('Очистить буфер?')) return;
+    closeMenu(fileMenu);
+    if (state.recording || state.starting || state.stopping || state.opening || state.demoRunning) return;
+    if ((state.stats?.pairs || state.stats?.uartPackets) && !confirm('Очистить буфер?')) return;
     readConfig();
     state.calib = C.defaultCalibration(state.cfg.shuntOhm, state.cfg.shuntRangeMv);
-    worker.postMessage({ type: 'reset', capacity: capacityForConfig(), cfg: state.cfg,
-      calib: state.calib });
     state.source = 'live';
-    state.uartRecent = [];
-    state.uartItems = [];
-    state.uartQueryActive = false;
-    renderUartList(false);
+    state.lastError = '';
     $('stSource').textContent = 'живая запись';
+    worker.postMessage({ type: 'reset', capacity: capacityForConfig(), cfg: state.cfg, calib: state.calib });
   });
-  $('butSave').addEventListener('click', () => worker.postMessage({ type: 'save-combined' }));
-  $('butSavePprec').addEventListener('click', () => worker.postMessage({ type: 'save-pprec' }));
-  $('butUartJson').addEventListener('click', () => worker.postMessage({ type: 'export-uart', kind: 'json' }));
-  $('butUartCsv').addEventListener('click', () => worker.postMessage({ type: 'export-uart', kind: 'csv' }));
+  for (const [id, message] of Object.entries({
+    butSave: { type: 'save-combined' },
+    butSavePprec: { type: 'save-pprec' },
+    butUartJson: { type: 'export-uart', kind: 'json' },
+    butUartCsv: { type: 'export-uart', kind: 'csv' },
+  })) {
+    $(id).addEventListener('click', () => {
+      closeMenu(fileMenu);
+      worker.postMessage(message);
+    });
+  }
+  $('butOpen').addEventListener('click', () => {
+    closeMenu(fileMenu);
+    $('fileOpen').click();
+  });
   $('fileOpen').addEventListener('change', (e) => {
-    const f = e.target.files && e.target.files[0];
-    if ((state.recording || state.starting || state.stopping) && f) {
-      logErr('сначала остановите измерение');
-      e.target.value = '';
-      return;
-    }
-    if (f) {
-      state.uartRecent = [];
-      state.uartItems = [];
-      state.uartQueryActive = false;
-      renderUartList(false);
-      openFile(f);
-    }
+    const file = e.target.files?.[0];
+    if (file) openFile(file);
     e.target.value = '';
   });
 
   $('butFit').addEventListener('click', fitView);
-  $('butZoomIn').addEventListener('click', () => {
-    const r = canvas.getBoundingClientRect();
-    queueViewport({ zoomAt: { x: r.width / 2, width: r.width, factor: 2 }, autoAll: false, follow: state.follow });
-  });
-  $('butZoomOut').addEventListener('click', () => {
-    const r = canvas.getBoundingClientRect();
-    queueViewport({ zoomAt: { x: r.width / 2, width: r.width, factor: 0.5 }, autoAll: false, follow: state.follow });
-  });
+  for (const [id, factor] of [['butZoomIn', 2], ['butZoomOut', 0.5]]) {
+    $(id).addEventListener('click', () => {
+      const width = state.lastFrame?.layout?.plotWidth ?? canvas.clientWidth;
+      zoomView(factor, width / 2, width);
+    });
+  }
   $('follow').addEventListener('change', () => {
     state.follow = $('follow').checked;
     if (state.follow && state.lastFrame) {
@@ -919,9 +1117,7 @@ function init() {
   for (const id of ['showDio', 'showPoints', 'showRange', 'showGrid', 'overlay']) {
     $(id).addEventListener('change', () => pushView());
   }
-  $('withAvg').addEventListener('change', () => {
-    worker.postMessage({ type: 'metrics', withAvg: $('withAvg').checked });
-  });
+  $('withAvg').addEventListener('change', requestMetrics);
   for (const id of ['speed', 'retention', 'clk', 'pktcnt', 'shunt', 'adcRange']) {
     $(id).addEventListener('change', updateStorageEstimate);
   }
@@ -939,7 +1135,7 @@ function init() {
     const row = e.target.closest('.uart-row');
     if (row) selectUart(Number(row.dataset.index));
   });
-  $('uartAuto').addEventListener('change', () => renderUartList(true));
+  $('uartAuto').addEventListener('change', () => renderUartList($('uartAuto').checked && !state.uartQueryActive));
   $('uartMode').addEventListener('change', () => renderUartList(false));
   $('butUartSearch').addEventListener('click', () => runUartQuery(0));
   $('butUartMore').addEventListener('click', () => runUartQuery(state.uartNext));
@@ -949,8 +1145,11 @@ function init() {
     runUartQuery(0);
   });
 
+  initPanels();
   initChart();
+  resetUartView();
   updateStorageEstimate();
+  updateCaptureControls();
   setInterval(() => worker.postMessage({ type: 'poll' }), 500);
   window.addEventListener('beforeunload', (e) => {
     if (state.recording || (state.stats && state.stats.pairs)) {
@@ -968,14 +1167,8 @@ function init() {
     calib: C.defaultCalibration(),
     capacity: Math.ceil(1e6 / (2 * 84) * 300),
   });
-  if (autoDemo) {
-    initialReady.then(() => {
-      state.demoRunning = true;
-      $('butDemo').disabled = true;
-      worker.postMessage({ type: 'demo', seconds: autoDemo, rate: 10000 });
-    }).catch((e) => logErr(e.message));
-  }
-  log('готово. Откройте демо без прибора или подключите порт. Страница ничего не отправляет в сеть.');
+  if (initialReady) initialReady.then(() => startDemo(autoDemo)).catch((e) => logErr(e.message));
+  log('Готово. «Файл → Демо» работает без прибора. Страница не использует сеть.');
 }
 
 init();

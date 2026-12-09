@@ -6,179 +6,435 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; worker-src blob:; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">
 <title>PowerProfiler — быстрый просмотр U/I/DIO/UART</title>
 <style>
-  :root { color-scheme: dark; }
+  :root {
+    color-scheme: dark;
+    --bg: #111820;
+    --surface: #17212b;
+    --surface-raised: #1c2834;
+    --line: #2b3a47;
+    --text: #e6edf3;
+    --muted: #9aabba;
+    --I: #76e39c;
+    --U: #f6d365;
+    --UART: #b894ff;
+    --DIO: #64d8ff;
+    --focus: #8bc8ff;
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 12px 16px 44px; background: #14171b; color: #e6eaee;
-         font: 13px/1.45 "Segoe UI", system-ui, sans-serif; }
-  h1 { margin: 0; font-size: 18px; font-weight: 600; }
-  h2 { margin: 18px 0 7px; font-size: 13px; color: #9fb2c4; font-weight: 600; }
+  [hidden] { display: none !important; }
+  html, body { width: 100%; height: 100%; margin: 0; }
+  body {
+    display: flex; flex-direction: column; min-width: 0; min-height: 360px;
+    background: var(--bg); color: var(--text);
+    font: 13px/1.35 "Segoe UI", system-ui, sans-serif;
+  }
   button, input, select { font: inherit; }
   button, input[type=number], input[type=text], select {
-    background: #1d2229; color: #e6eaee; border: 1px solid #343d48; border-radius: 6px; padding: 5px 8px;
+    color: var(--text); background: var(--surface-raised); border: 1px solid var(--line);
+    border-radius: 5px; padding: 5px 8px;
   }
-  button { cursor: pointer; }
-  button:hover:not(:disabled) { border-color: #52718e; }
-  button:disabled { opacity: .45; cursor: default; }
-  button.primary { background: #235d8c; border-color: #337caf; }
-  button.danger { background: #772f35; border-color: #a0434b; }
-  input[type=number] { width: 82px; }
-  input[type=text] { min-width: 150px; }
-  label { display: inline-flex; align-items: center; gap: 5px; }
-  .row { display: flex; flex-wrap: wrap; gap: 7px 12px; align-items: center; margin: 7px 0; }
-  .muted, .hint { color: #8795a3; font-size: 12px; }
-  .hint { margin: 5px 0; }
-  #chartWrap { position: relative; width: 100%; height: clamp(460px, 62vh, 780px); margin-top: 8px; }
-  #chart { position: absolute; inset: 0; width: 100%; height: 100%; display: block; background: #101215;
-           border: 1px solid #2b333d; border-radius: 8px; cursor: crosshair; touch-action: none; }
-  .metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(190px,1fr)); gap: 6px 12px; }
-  .stat { padding: 6px 9px; border: 1px solid #2a313a; border-radius: 7px; background: #191d23; min-height: 48px; }
-  .stat span { color: #8795a3; font-size: 11px; }
-  .stat b { display: block; margin-top: 2px; font-size: 14px; font-weight: 600; }
-  #log { height: 130px; overflow: auto; white-space: pre-wrap; padding: 7px 9px;
-         background: #101215; border: 1px solid #2a313a; border-radius: 7px;
-         font: 12px/1.45 Consolas, monospace; }
-  #log .err { color: #ff9696; }
-  #progress { color: #d9c8ff; }
-  #curInfo { color: #b9c6d2; }
-  .uart-toolbar { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
-  #uartList { position: relative; height: 280px; overflow: auto; background: #0e1114;
-              border: 1px solid #2a313a; border-radius: 7px; font: 12px/27px Consolas, monospace; }
+  button { cursor: pointer; white-space: nowrap; }
+  button:hover:not(:disabled), summary:hover { border-color: #526b80; }
+  button:disabled { opacity: .48; cursor: default; }
+  button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible,
+  .uart-row:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  button.primary { background: #205a79; border-color: #3281a7; }
+  button.danger { background: #702f38; border-color: #a34a55; }
+  input[type=number] { width: 86px; }
+  input[type=text] { min-width: 0; }
+  input[type=checkbox] { accent-color: #7ab7dc; margin: 0; }
+  label { display: inline-flex; align-items: center; gap: 6px; }
+  .muted, .hint { color: var(--muted); }
+  .hint { margin: 4px 0; font-size: 12px; }
+  .mono { font-family: Consolas, "SFMono-Regular", monospace; }
+
+  .topbar {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 10px; min-height: 48px;
+    padding: 6px 10px; border-bottom: 1px solid var(--line); background: #151e27;
+  }
+  h1 { margin: 0; font-size: 17px; line-height: 1.1; font-weight: 650; white-space: nowrap; }
+  .identity { display: flex; align-items: center; gap: 10px; }
+  .connection { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  #devInfo { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #runStatus {
+    display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line);
+    border-radius: 999px; padding: 3px 8px; color: #c1ccd6; white-space: nowrap;
+  }
+  #runStatus::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #8997a4; }
+  #runStatus[data-state="active"] { color: var(--I); border-color: #396b4c; }
+  #runStatus[data-state="active"]::before { background: var(--I); }
+  #runStatus[data-state="busy"] { color: var(--U); border-color: #746336; }
+  #runStatus[data-state="busy"]::before { background: var(--U); }
+  #runStatus[data-state="ready"] { color: #9ed5ff; border-color: #426783; }
+  #runStatus[data-state="ready"]::before { background: #9ed5ff; }
+  #captureInfo { min-width: 0; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+  #statusAlert {
+    max-width: min(36vw, 430px); overflow: hidden; text-overflow: ellipsis; text-align: left;
+    color: #ffd2d2; background: #48262a; border-color: #8c424b;
+  }
+  .top-spacer { flex: 1 1 auto; }
+  .top-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
+
+  .menudetails { position: relative; }
+  .menudetails > summary {
+    list-style: none; cursor: pointer; user-select: none; border: 1px solid var(--line);
+    border-radius: 5px; padding: 6px 10px; background: var(--surface-raised); white-space: nowrap;
+  }
+  .menudetails > summary::-webkit-details-marker { display: none; }
+  .menudetails > summary::after { content: '▾'; margin-inline-start: 4px; color: var(--muted); }
+  .menu-pop {
+    position: absolute; z-index: 20; top: calc(100% + 5px); right: 0; width: min(330px, calc(100vw - 16px));
+    display: flex; flex-direction: column; gap: 5px; padding: 8px; border: 1px solid #405262;
+    border-radius: 7px; background: #1a2530; box-shadow: 0 8px 24px #0009;
+    max-height: calc(100dvh - 120px); overflow: auto;
+  }
+  .menu-pop > button { text-align: left; }
+  .menu-separator { height: 1px; margin: 3px 0; background: var(--line); }
+  .menu-label { color: var(--muted); font-size: 11px; }
+  .menu-checks { display: grid; gap: 7px; padding: 3px 2px; }
+  .menu-checks label { align-items: flex-start; }
+  .menu-help { margin: 2px 0; color: var(--muted); font-size: 11px; line-height: 1.4; }
+  .viewbar {
+    z-index: 2; flex: 0 0 auto; display: flex; align-items: center; gap: 6px;
+    min-height: 42px; padding: 4px 9px; border-bottom: 1px solid var(--line); background: #131c25;
+  }
+  .viewbar .divider { width: 1px; height: 22px; margin: 0 2px; background: var(--line); }
+  #butZoomIn, #butZoomOut { min-width: 33px; padding-inline: 8px; }
+  .follow-label { white-space: nowrap; }
+  .fit-short { display: none; }
+  #butUartToggle { color: var(--UART); border-color: #51416f; }
+  #butUartToggle[aria-expanded="true"] { background: #322747; border-color: #9d7dc9; }
+  #uartCount { margin-left: 4px; padding: 1px 5px; border-radius: 999px; color: #e5d7ff; background: #44345d; font-size: 11px; }
+  #curInfo {
+    display: flex; flex: 1 1 auto; justify-content: flex-end; gap: 11px; min-width: 140px;
+    overflow: hidden; color: #d3dde6; white-space: nowrap; font: 12px/1.2 Consolas, monospace;
+  }
+  #curT { color: #d3dde6; }
+  #curI { color: var(--I); }
+  #curU { color: var(--U); }
+  #curDio { color: var(--DIO); }
+  #progress { flex: 0 1 auto; min-width: 0; overflow: hidden; color: #d2c1f5; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+  #progress:empty { display: none; }
+
+  #workspace { position: relative; display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
+  #chartArea { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; }
+  #chartWrap { position: relative; flex: 1 1 auto; width: 100%; min-width: 0; min-height: 0; margin: 0; padding: 0; }
+  #chart {
+    position: absolute; inset: 0; display: block; width: 100%; height: 100%;
+    background: #0c1219; border: 0; border-radius: 0; cursor: crosshair; touch-action: none;
+  }
+
+  #emptyChart {
+    position: absolute; inset: 12px 12px 45px; display: grid; place-content: center;
+    justify-items: center; text-align: center; gap: 8px; pointer-events: none;
+  }
+  #emptyChart strong { font-size: 16px; }
+  #emptyChart p { margin: 0 0 4px; color: var(--muted); }
+  #emptyChart button { pointer-events: auto; }
+
+  #uartPanel {
+    display: flex; flex: 0 0 340px; flex-direction: column; min-width: 280px; min-height: 0;
+    padding: 8px; overflow: auto; border-left: 1px solid var(--line); background: #151e27;
+  }
+  .uart-head { display: flex; flex: 0 0 auto; align-items: center; gap: 8px; margin-bottom: 7px; }
+  .uart-head h2 { flex: 1; margin: 0; color: var(--text); font-size: 13px; }
+  #uartInfo { color: var(--muted); font-size: 11px; font-weight: 400; }
+  #butCloseUart { min-width: 30px; padding: 3px 7px; font-size: 17px; line-height: 1; }
+  .uart-toolbar { display: grid; flex: 0 0 auto; gap: 5px; }
+  .uart-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+  #uartMode, #uartSearchMode { padding: 4px 5px; }
+  #uartSearch { flex: 1 1 90px; width: 90px; min-width: 70px; }
+  #butUartSearch, #butUartMore, #butUartReset { padding: 4px 7px; }
+  .uart-toolbar label { font-size: 11px; }
+  #uartQueryStatus { font-size: 11px; }
+  #uartQueryStatus:empty { display: none; }
+  #uartList {
+    position: relative; flex: 1 1 auto; min-height: 70px; margin-top: 6px; overflow: auto;
+    background: #0e151d; border: 1px solid var(--line); border-radius: 5px;
+    font: 12px/27px Consolas, "SFMono-Regular", monospace; overscroll-behavior: contain; scrollbar-gutter: stable;
+  }
   #uartSpacer { position: relative; width: 100%; }
-  .uart-row { position: absolute; left: 0; right: 0; height: 27px; display: flex; align-items: center; gap: 10px;
-              padding: 0 9px; border: 0; border-bottom: 1px solid #1d232a; border-radius: 0; background: transparent;
-              text-align: left; font: inherit; white-space: nowrap; }
-  .uart-row:hover { background: #182029; }
-  .uart-row.selected { background: #233246; }
-  .uart-time { flex: 0 0 92px; color: #a98adb; }
-  .uart-preview { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; color: #d2dae1; }
-  .uart-len { flex: 0 0 52px; text-align: right; color: #7f8d9a; }
-  .uart-empty { padding: 12px; color: #758390; }
-  #uartSelected { min-height: 76px; max-height: 140px; overflow: auto; white-space: pre-wrap; margin-top: 7px;
-                  padding: 8px; background: #101215; border: 1px solid #2a313a; border-radius: 7px;
-                  font: 12px/1.45 Consolas, monospace; color: #c9d2db; }
-  .mono { font-family: Consolas, monospace; }
-  .pill { display: inline-block; padding: 1px 6px; border: 1px solid #34404c; border-radius: 999px; color: #9fb0bf; }
-  @media (max-width: 700px) { body { padding: 8px; } .metrics { grid-template-columns: 1fr 1fr; } }
+  .uart-row {
+    position: absolute; left: 0; right: 0; display: flex; align-items: center; gap: 8px;
+    height: 27px; padding: 0 7px; border: 0; border-bottom: 1px solid #202c37;
+    border-radius: 0; background: transparent; text-align: left; font: inherit; white-space: nowrap;
+  }
+  .uart-row:hover { background: #1c2a37; }
+  .uart-row.selected { background: #26394b; }
+  .uart-time { flex: 0 0 80px; color: var(--UART); }
+  .uart-preview { flex: 1 1 auto; overflow: hidden; color: #d2dae1; text-overflow: ellipsis; }
+  .uart-len { flex: 0 0 40px; color: var(--muted); text-align: right; }
+  .uart-empty { padding: 10px; color: var(--muted); white-space: normal; }
+  #uartSelected {
+    flex: 0 1 auto; min-height: 56px; max-height: 112px; overflow: auto; margin: 6px 0 0;
+    padding: 6px 8px; background: #161924; border: 1px solid #4c3b66; border-radius: 5px;
+    color: #d5dfe8; white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.4 Consolas, monospace;
+  }
+  .uart-note { flex: 0 0 auto; margin: 5px 0 0; color: var(--muted); font-size: 10px; }
+  #workspace:has(#uartPanel:not([hidden])) #uartPanel { display: flex; }
+
+  dialog {
+    width: min(760px, calc(100vw - 24px)); max-width: none; max-height: min(88dvh, 760px);
+    padding: 0; overflow: hidden; color: var(--text); background: #17212b;
+    border: 1px solid #465968; border-radius: 9px; box-shadow: 0 18px 70px #000b;
+  }
+  dialog::backdrop { background: #05090dcc; }
+  .dialog-head {
+    display: flex; align-items: center; gap: 12px; padding: 10px 13px;
+    border-bottom: 1px solid var(--line); background: #1a2631;
+  }
+  .dialog-head h2 { flex: 1; margin: 0; color: var(--text); font-size: 15px; }
+  .dialog-body { max-height: calc(88dvh - 48px); overflow: auto; padding: 12px; overscroll-behavior: contain; }
+  .dialog-body > h2 { margin: 12px 0 6px; color: var(--muted); font-size: 13px; font-weight: 600; }
+  .settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px 14px; }
+  .setting { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+  .setting label { color: #cbd6df; }
+  .setting select { max-width: 100%; }
+  .setting input[type=text] { width: 58px; }
+  .dialog-hints { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line); }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 6px; }
+  .stat { min-width: 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; background: #131c25; }
+  .stat span { color: var(--muted); font-size: 11px; }
+  .stat b { display: block; margin-top: 2px; overflow-wrap: anywhere; font-size: 13px; font-weight: 600; }
+  #log {
+    height: min(23vh, 170px); min-height: 75px; overflow: auto; margin-top: 10px;
+    padding: 7px 9px; white-space: pre-wrap; background: #0e151d; border: 1px solid var(--line);
+    border-radius: 5px; font: 11px/1.4 Consolas, monospace;
+  }
+  #log .err { color: #ff9a9a; }
+  @media (max-width: 860px) {
+    #devInfo { display: none; }
+  }
+  @media (max-width: 760px) {
+    .topbar, .viewbar { position: relative; flex-wrap: wrap; gap: 5px; padding: 5px 7px; }
+    .topbar { z-index: 3; min-height: 0; }
+    .menudetails { position: static; }
+    .menu-pop { right: 7px; max-height: calc(100dvh - 125px); }
+    .identity { flex: 1 1 auto; gap: 7px; }
+    h1 { font-size: 15px; }
+    .connection { flex: 0 0 auto; }
+    .top-actions { order: 2; gap: 4px; }
+    #captureInfo { order: 3; flex: 1 1 92px; font-size: 11px; text-align: right; }
+    #statusAlert { order: 4; flex: 0 1 auto; max-width: 100%; }
+    .top-spacer, .viewbar .divider { display: none; }
+    #curInfo { flex-basis: 100%; justify-content: flex-start; min-width: 0; padding: 2px 0; }
+    #progress { flex: 1 1 100%; }
+    #workspace { flex-direction: column; }
+    #uartPanel {
+      flex: 0 0 clamp(175px, 42%, 290px); width: 100%; min-width: 0; padding: 6px 7px;
+      border-top: 1px solid var(--line); border-left: 0;
+    }
+    #uartSelected { max-height: 72px; }
+    .uart-note { margin-top: 3px; }
+  }
+  @media (max-width: 440px) {
+    .top-actions > button, .menudetails > summary { padding-inline: 6px; }
+    .top-actions, .viewbar { font-size: 12px; }
+    .viewbar { gap: 4px; }
+    #butZoomIn, #butZoomOut { min-width: 29px; }
+    #butUartToggle { padding-inline: 6px; }
+    .fit-wide { display: none; }
+    .fit-short { display: inline; }
+    #curInfo { gap: 6px; font-size: 11px; }
+  }
+  @media (max-height: 500px) {
+    .topbar, .viewbar { min-height: 34px; padding-block: 3px; }
+    .uart-head { margin-bottom: 3px; }
+    #uartPanel { padding-block: 4px; }
+    .dialog-body { max-height: calc(88dvh - 42px); }
+  }
+  @media (max-height: 560px) and (max-width: 760px) {
+    body:has(#uartPanel:not([hidden])) { min-height: 490px; }
+  }
 </style>
 </head>
 <body>
-<h1>PowerProfiler — быстрый просмотр U/I + 8 DIO + UART</h1>
-<div class="muted">Standalone, без библиотек и сервера. Кольцо 5/30 минут, инкрементальные summary-блоки,
-минимум чтения сырых точек при обзоре. Данные не покидают браузер.</div>
+<header class="topbar">
+  <div class="identity">
+    <h1>PowerProfiler</h1>
+    <span id="runStatus" data-state="idle" role="status">Ожидание</span>
+  </div>
+  <div class="connection">
+    <button id="butConnect" type="button">Подключить</button>
+    <span id="devInfo" class="muted" hidden>прибор не подключён</span>
+  </div>
+  <span id="captureInfo">Нет данных</span>
+  <span class="top-spacer"></span>
+  <button id="statusAlert" type="button" hidden aria-live="polite"></button>
+  <nav class="top-actions" aria-label="Действия и меню">
+    <button id="butStart" class="primary" type="button" disabled>Старт</button>
+    <button id="butStop" class="danger" type="button" hidden>Стоп</button>
+    <details id="fileMenu" class="menudetails">
+      <summary>Файл</summary>
+      <div class="menu-pop">
+        <button id="butOpen" type="button">Открыть…</button>
+        <input id="fileOpen" type="file" accept=".ppv2,.pprec,application/octet-stream" hidden>
+        <button id="butSave" type="button" title="Сохранить U/I, DIO и UART вместе" disabled>Сохранить .ppv2</button>
+        <button id="butSavePprec" type="button" title="Экспорт для совместимости, без UART" disabled>Экспорт .pprec</button>
+        <div class="menu-separator" role="separator"></div>
+        <span class="menu-label">Экспорт UART</span>
+        <button id="butUartJson" type="button" disabled>UART JSON</button>
+        <button id="butUartCsv" type="button" disabled>UART CSV</button>
+        <div class="menu-separator" role="separator"></div>
+        <label for="demoSeconds">Длительность демо</label>
+        <select id="demoSeconds" title="Длительность синтетической записи">
+          <option value="5">5 с</option>
+          <option value="60">1 мин</option>
+          <option value="300" selected>5 мин · 3 млн пар</option>
+          <option value="1800">30 мин · 18 млн пар</option>
+        </select>
+        <button id="butDemo" type="button">Демо</button>
+        <button id="butClear" type="button">Очистить</button>
+      </div>
+    </details>
+    <button id="butStats" type="button">Статистика</button>
+    <button id="butSettings" type="button">Настройки</button>
+  </nav>
+</header>
 
-<h2>Запись / источник</h2>
-<div class="row">
-  <button id="butConnect">Подключить</button>
-  <span id="devInfo" class="muted">прибор не подключён</span>
-  <button id="butStart" class="primary" disabled>Начать</button>
-  <button id="butStop" class="danger" disabled>Остановить</button>
-  <button id="butSave" disabled>Сохранить .ppv2 (U/I/DIO + UART)</button>
-  <button id="butSavePprec" disabled>Экспорт .pprec</button>
-  <label>открыть <input id="fileOpen" type="file" accept=".ppv2,.pprec,application/octet-stream"></label>
-  <button id="butDemo">Демо</button>
-  <select id="demoSeconds" title="Длительность синтетической записи">
-    <option value="5">5 с</option>
-    <option value="60">1 мин</option>
-    <option value="300" selected>5 мин · 3 млн пар</option>
-    <option value="1800">30 мин · 18 млн пар</option>
-  </select>
-  <button id="butClear">Очистить</button>
-</div>
-<div class="row">
-  <label>преобразование <select id="speed"></select></label>
-  <label>кольцо <select id="retention">
-    <option value="10">10 с</option><option value="30">30 с</option>
-    <option value="60">1 мин</option><option value="300" selected>5 мин</option>
-    <option value="600">10 мин</option><option value="1800">30 мин</option>
-  </select></label>
-  <label>I2C, кГц <input id="clk" type="number" value="1300" min="100" max="2000" step="100"></label>
-  <label>pktcnt <input id="pktcnt" type="number" value="20" min="2" max="34" step="2"></label>
-  <label>шунт, Ом <input id="shunt" type="number" value="0.33" min="0.001" max="1000" step="0.01"></label>
-  <label>диапазон VSHUNT <select id="adcRange">
-    <option value="163.84">±163,84 мВ</option>
-    <option value="40.96">±40,96 мВ · высокое разрешение, ×4</option>
-  </select></label>
-</div>
-<div class="row">
-  <label>UART cmd <span class="mono">0x</span><input id="uartCmd" class="mono" type="text" value="3C" maxlength="2" style="width:46px;min-width:0"></label>
-  <label>формат UART-пакета <select id="uartFormat">
-    <option value="raw">payload = байты UART</option>
-    <option value="u16seq+raw">u16 seq + байты</option>
-    <option value="u32seq+raw">u32 seq + байты</option>
-    <option value="u32abs+raw">u32 abs sample + байты</option>
-  </select></label>
-  <button id="butUartJson" disabled>UART JSON</button>
-  <button id="butUartCsv" disabled>UART CSV</button>
-  <span class="hint">UART: 0x3C — adapter ID, не подтверждённый протокол прошивки. Переключение формата не меняет хранилище.</span>
-</div>
-<div class="hint" id="storageEstimate"></div>
-<div class="hint" id="calInfo"></div>
-<div class="hint" id="storageInfo"></div>
-<div class="hint">Колесо — zoom к курсору; drag — сдвиг; двойной клик — весь буфер; клик по нижней полосе обзора — центрировать.
-При агрегации линия — среднее, полупрозрачная область — min/max; узкие импульсы DIO не исчезают. <span id="progress"></span></div>
-
-<h2>Просмотр</h2>
-<div class="row">
-  <button id="butFit">Всё / автомасштаб</button>
-  <button id="butZoomIn">+</button>
-  <button id="butZoomOut">−</button>
-  <label><input id="follow" type="checkbox"> следовать за новыми данными</label>
+<div class="viewbar" aria-label="Управление видом графика">
+  <button id="butFit" type="button" aria-label="Весь буфер" title="Показать весь буфер"><span class="fit-wide">Весь буфер</span><span class="fit-short">Всё</span></button>
+  <button id="butZoomIn" type="button" aria-label="Увеличить масштаб" title="Увеличить">+</button>
+  <button id="butZoomOut" type="button" aria-label="Уменьшить масштаб" title="Уменьшить">−</button>
+  <label class="follow-label"><input id="follow" type="checkbox"> К новым</label>
+  <span class="divider" aria-hidden="true"></span>
   <label><input id="showDio" type="checkbox" checked> DIO</label>
-  <label><input id="showRange" type="checkbox" checked> размах</label>
-  <label><input id="showPoints" type="checkbox" checked> точки</label>
-  <label><input id="showGrid" type="checkbox" checked> сетка</label>
-  <label><input id="overlay" type="checkbox"> U + I на одной шкале</label>
-  <label><input id="withAvg" type="checkbox"> средние</label>
-  <span id="curInfo" class="muted">—</span>
-</div>
-<div id="chartWrap"><canvas id="chart"></canvas></div>
-
-<h2>Метрики видимого окна</h2>
-<div class="metrics">
-  <div class="stat"><span>пар в окне</span><b id="mwPairs">—</b></div>
-  <div class="stat"><span>U min … max</span><b id="mwU">—</b></div>
-  <div class="stat"><span>I min … max</span><b id="mwI">—</b></div>
-  <div class="stat"><span>средние</span><b id="mwAvg">—</b></div>
-  <div class="stat"><span>DIO: активные биты, смены</span><b id="mwDio">—</b></div>
-  <div class="stat"><span>U во всём буфере</span><b id="maU">—</b></div>
-  <div class="stat"><span>I во всём буфере</span><b id="maI">—</b></div>
-</div>
-
-<h2>Состояние</h2>
-<div class="metrics">
-  <div class="stat"><span>пар в буфере</span><b id="stPairs">0</b></div>
-  <div class="stat"><span>получено / вытеснено</span><b id="stReceived">0 / 0</b></div>
-  <div class="stat"><span>пар/с (средняя)</span><b id="stRate">0</b></div>
-  <div class="stat"><span>длительность</span><b id="stTime">0 с</b></div>
-  <div class="stat"><span>память</span><b id="stMem">—</b></div>
-  <div class="stat"><span>ошибки кадров / устройства</span><b id="stBad">0 / 0</b></div>
-  <div class="stat"><span>оценка пропусков / кольцо</span><b id="stLoss">—</b></div>
-  <div class="stat"><span>DIO сейчас</span><b id="stDio">—</b></div>
-  <div class="stat"><span>UART пакетов / потеряно</span><b id="stUart">0 / 0</b></div>
-  <div class="stat"><span>кадр CPU</span><b id="stFrame">—</b></div>
-  <div class="stat"><span>окно</span><b id="stWindow">—</b></div>
-  <div class="stat"><span>режим</span><b id="stView">—</b></div>
-  <div class="stat"><span>источник</span><b id="stSource">живая запись</b></div>
+  <button id="butUartToggle" type="button" aria-controls="uartPanel" aria-expanded="false" aria-label="Показать панель UART">UART<span id="uartCount" hidden aria-label="Пакеты UART">0</span></button>
+  <details id="viewMenu" class="menudetails">
+    <summary>Вид</summary>
+    <div class="menu-pop">
+      <div class="menu-checks">
+        <label><input id="showRange" type="checkbox" checked> Размах min/max</label>
+        <label><input id="showPoints" type="checkbox" checked> Точки</label>
+        <label><input id="showGrid" type="checkbox" checked> Сетка</label>
+        <label><input id="overlay" type="checkbox"> Совместить U и I (свои шкалы)</label>
+      </div>
+      <div class="menu-separator" role="separator"></div>
+      <p class="menu-help">Колесо — масштаб к курсору; перетаскивание — сдвиг. Двойной клик — весь буфер. Клик по полосе обзора центрирует видимое окно.</p>
+      <p class="menu-help">При агрегации линия показывает среднее, полупрозрачная область — min/max. Узкие импульсы DIO сохраняются.</p>
+    </div>
+  </details>
+  <span id="curInfo" aria-label="Показания в позиции курсора">
+    <span id="curT">t —</span><span id="curI">I —</span><span id="curU">U —</span><span id="curDio">DIO —</span>
+  </span>
+  <span id="progress" role="status" aria-live="polite"></span>
 </div>
 
-<h2>UART-журнал <span id="uartInfo" class="muted"></span></h2>
-<div class="uart-toolbar">
-  <select id="uartMode" title="Что показывать в строках и при поиске">
-    <option value="text">text</option><option value="hex">HEX</option>
-  </select>
-  <input id="uartSearch" type="text" placeholder="поиск по пакетам" style="flex:1;min-width:180px">
-  <select id="uartSearchMode"><option value="text">в text</option><option value="hex">в HEX</option></select>
-  <button id="butUartSearch">Найти в журнале</button>
-  <button id="butUartMore" disabled>Ещё</button>
-  <button id="butUartReset">Сбросить</button>
-  <label><input id="uartAuto" type="checkbox" checked> автопрокрутка</label>
-  <span id="uartQueryStatus" class="muted"></span>
-</div>
-<div id="uartList" style="margin-top:7px"><div id="uartSpacer"></div></div>
-<div id="uartSelected">Клик по маркеру/строке — переход по времени. Привязка UART к аналоговому отсчёту приблизительная.</div>
+<main id="workspace">
+  <section id="chartArea" aria-label="График измерений">
+    <div id="chartWrap">
+      <canvas id="chart" aria-label="График напряжения, тока и цифровых линий"></canvas>
+      <div id="emptyChart">
+        <strong>Нет записи</strong>
+        <p>Подключите прибор, откройте файл или попробуйте демо.</p>
+        <button id="butQuickDemo" class="primary" type="button">Демо · 5 с</button>
+      </div>
+    </div>
+  </section>
+  <aside id="uartPanel" hidden aria-label="Журнал UART">
+    <div class="uart-head">
+      <h2>UART <span id="uartInfo" class="muted"></span></h2>
+      <button id="butCloseUart" type="button" aria-label="Закрыть панель UART" title="Закрыть">×</button>
+    </div>
+    <div class="uart-toolbar">
+      <div class="uart-controls">
+        <input id="uartSearch" type="text" placeholder="Поиск по пакетам" aria-label="Поиск по пакетам">
+        <select id="uartSearchMode" aria-label="Режим поиска">
+          <option value="text">В тексте</option><option value="hex">В HEX</option>
+        </select>
+        <button id="butUartSearch" type="button">Найти</button>
+      </div>
+      <div class="uart-controls">
+        <label for="uartMode">Строки:</label>
+        <select id="uartMode">
+          <option value="text">Текст</option><option value="hex">HEX</option>
+        </select>
+        <label><input id="uartAuto" type="checkbox" checked> Автопрокрутка</label>
+        <button id="butUartMore" type="button" disabled hidden>Ещё</button>
+        <button id="butUartReset" type="button">Сбросить</button>
+      </div>
+      <span id="uartQueryStatus" class="muted" aria-live="polite"></span>
+    </div>
+    <pre id="uartSelected" hidden tabindex="0" aria-label="Выбранный пакет UART"></pre>
+    <div id="uartList" role="region" aria-label="Пакеты UART"><div id="uartSpacer"></div></div>
+    <p class="uart-note">Привязка времени UART к аналоговому отсчёту приблизительная.</p>
+  </aside>
+</main>
 
-<h2>Журнал событий</h2>
-<div id="log"></div>
+<dialog id="settingsDialog" aria-labelledby="settingsTitle">
+  <div class="dialog-head">
+    <h2 id="settingsTitle">Настройки</h2>
+    <button id="butCloseSettings" type="button" aria-label="Закрыть настройки">Готово</button>
+  </div>
+  <div class="dialog-body">
+    <div class="settings-grid">
+      <div class="setting"><label for="speed">Преобразование</label><select id="speed"></select></div>
+      <div class="setting"><label for="retention">Кольцо хранения</label><select id="retention">
+        <option value="10">10 с</option><option value="30">30 с</option>
+        <option value="60">1 мин</option><option value="300" selected>5 мин</option>
+        <option value="600">10 мин</option><option value="1800">30 мин</option>
+      </select></div>
+      <div class="setting"><label for="clk">I2C, кГц</label><input id="clk" type="number" value="1300" min="100" max="2000" step="100"></div>
+      <div class="setting"><label for="pktcnt">pktcnt</label><input id="pktcnt" type="number" value="20" min="2" max="34" step="2"></div>
+      <div class="setting"><label for="shunt">Шунт, Ом</label><input id="shunt" type="number" value="0.33" min="0.001" max="1000" step="0.01"></div>
+      <div class="setting"><label for="adcRange">Диапазон VSHUNT</label><select id="adcRange">
+        <option value="163.84">±163,84 мВ</option>
+        <option value="40.96">±40,96 мВ · высокое разрешение, ×4</option>
+      </select></div>
+      <div class="setting"><label for="uartCmd">UART cmd <span class="mono">0x</span></label><input id="uartCmd" class="mono" type="text" value="3C" maxlength="2" aria-label="UART cmd, шестнадцатеричное значение"></div>
+      <div class="setting"><label for="uartFormat">Формат UART-пакета</label><select id="uartFormat">
+        <option value="raw">payload = байты UART</option>
+        <option value="u16seq+raw">u16 seq + байты</option>
+        <option value="u32seq+raw">u32 seq + байты</option>
+        <option value="u32abs+raw">u32 abs sample + байты</option>
+      </select></div>
+    </div>
+    <div class="dialog-hints">
+      <p class="hint">UART: 0x3C — adapter ID, не подтверждённый протокол прошивки. Переключение формата не меняет хранилище.</p>
+      <div class="hint" id="storageEstimate"></div>
+      <div class="hint" id="calInfo"></div>
+      <div class="hint" id="storageInfo"></div>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="statsDialog" aria-labelledby="statsTitle">
+  <div class="dialog-head">
+    <h2 id="statsTitle">Статистика</h2>
+    <button id="butCloseStats" type="button" aria-label="Закрыть статистику">Готово</button>
+  </div>
+  <div class="dialog-body">
+    <h2>Метрики видимого окна</h2>
+    <label class="hint"><input id="withAvg" type="checkbox"> Считать средние</label>
+    <div class="metrics">
+      <div class="stat"><span>Пар в окне</span><b id="mwPairs">—</b></div>
+      <div class="stat"><span>U min … max</span><b id="mwU">—</b></div>
+      <div class="stat"><span>I min … max</span><b id="mwI">—</b></div>
+      <div class="stat"><span>Средние</span><b id="mwAvg">—</b></div>
+      <div class="stat"><span>DIO: активные биты, смены</span><b id="mwDio">—</b></div>
+      <div class="stat"><span>U во всём буфере</span><b id="maU">—</b></div>
+      <div class="stat"><span>I во всём буфере</span><b id="maI">—</b></div>
+    </div>
+    <h2>Состояние и счётчики</h2>
+    <div class="metrics">
+      <div class="stat"><span>Пар в буфере</span><b id="stPairs">0</b></div>
+      <div class="stat"><span>Получено / вытеснено</span><b id="stReceived">0 / 0</b></div>
+      <div class="stat"><span>Пар/с (скорость записи или номинал)</span><b id="stRate">0</b></div>
+      <div class="stat"><span>Длительность</span><b id="stTime">0 с</b></div>
+      <div class="stat"><span>Память</span><b id="stMem">—</b></div>
+      <div class="stat"><span>Ошибки кадров / устройства</span><b id="stBad">0 / 0</b></div>
+      <div class="stat"><span>Оценка пропусков / кольцо</span><b id="stLoss">—</b></div>
+      <div class="stat"><span>DIO сейчас</span><b id="stDio">—</b></div>
+      <div class="stat"><span>UART пакетов / потеряно</span><b id="stUart">0 / 0</b></div>
+      <div class="stat"><span>Кадр CPU</span><b id="stFrame">—</b></div>
+      <div class="stat"><span>Окно</span><b id="stWindow">—</b></div>
+      <div class="stat"><span>Режим</span><b id="stView">—</b></div>
+      <div class="stat"><span>Источник</span><b id="stSource">живая запись</b></div>
+    </div>
+    <h2>Журнал событий</h2>
+    <div id="log" role="log" aria-live="polite"></div>
+  </div>
+</dialog>
 
 <script id="worker-source" type="text/plain">/*
  * PowerProfiler Viewer core: protocol parser, bounded 7-byte ring and
@@ -1111,7 +1367,7 @@ let statusSnapshots = [];
 let device = {};
 
 let vp = { from: 0, to: 64, autoAll: true, follow: false };
-let view = { width: 1000, height: 520, dpr: 1, showDio: true, showPoints: true, showRange: true, showGrid: true, overlay: false };
+let view = { width: 1000, height: 520, dpr: 1, showDio: true, showPoints: true, showRange: true, showGrid: true, overlay: false, selectedUartAbs: null };
 let canvas = null;
 let ctx = null;
 let canvasW = 0;
@@ -1236,6 +1492,7 @@ function resetStore(capacity) {
   statusSnapshots = [];
   avgRequested = false;
   device = {};
+  view.selectedUartAbs = null;
   vp = { from: 0, to: Math.max(1, store.endAbs), autoAll: true, follow: false };
   configureParser();
 }
@@ -1380,37 +1637,78 @@ function computeScales(cols) {
   return { u: make(uLo, uHi, ku), i: make(iLo, iHi, ki) };
 }
 
+function chartLayout() {
+  const width = Math.max(1, Number(view.width) || 1);
+  const height = Math.max(1, Number(view.height) || 1);
+  const plotLeft = Math.min(view.overlay ? 66 : 46, width * 0.18);
+  const rightMargin = Math.min(70, width * 0.22);
+  const plotWidth = Math.max(1, width - plotLeft - rightMargin);
+  const plotTop = Math.min(21, Math.floor(height * 0.12));
+  const overviewTop = height - Math.min(32, Math.floor(height * 0.18));
+  const axisTop = overviewTop - Math.min(27, Math.floor(height * 0.17));
+  const signalHeight = axisTop - plotTop;
+  const dioHeight = view.showDio ? Math.min(96, Math.floor(signalHeight * 0.4)) : 0;
+  const dioTop = axisTop - dioHeight;
+  const analogBottom = dioTop - (dioHeight ? Math.min(5, signalHeight * 0.03) : 0);
+  const analogHeight = analogBottom - plotTop;
+  const gap = Math.min(9, analogHeight * 0.08);
+  const iBottom = plotTop + (analogHeight - gap) * 0.53;
+  return {
+    width, height, plotLeft, plotWidth, plotRight: plotLeft + plotWidth,
+    plotTop, axisTop, overviewTop,
+    iArea: { top: plotTop, bottom: iBottom },
+    uArea: { top: iBottom + gap, bottom: analogBottom },
+    overlayArea: { top: plotTop, bottom: analogBottom },
+    dioArea: dioHeight ? { top: dioTop, bottom: axisTop } : null,
+    overviewArea: { top: overviewTop, bottom: height },
+  };
+}
+
 function ymap(v, area, scale) {
   const y = area.bottom - ((v - scale.a) / Math.max(1e-12, scale.b - scale.a)) * (area.bottom - area.top);
   return Math.max(area.top, Math.min(area.bottom, y));
 }
 
-function drawGrid(area, scale, unit, digits) {
-  ctx.font = '10px Consolas, monospace';
-  ctx.textAlign = 'right';
-  for (let k = 0; k <= 4; k++) {
-    const v = scale.a + (scale.b - scale.a) * k / 4;
+function drawScaleGuides(area, scale, layout, { left = false, grid = true, color }) {
+  const h = area.bottom - area.top;
+  const count = Math.min(6, Math.max(2, Math.floor(h / 34) + 1));
+  const step = (scale.b - scale.a) / (count - 1);
+  const digits = Math.max(0, Math.min(9, 1 - Math.floor(Math.log10(Math.max(1e-12, step)))));
+  const x = left ? layout.plotLeft - 5 : layout.plotRight + 5;
+  const maxWidth = left ? x - 3 : layout.width - x - 3;
+  ctx.font = '11px Consolas, monospace';
+  ctx.textAlign = left ? 'right' : 'left';
+  for (let k = 0; k < count; k++) {
+    const v = scale.a + step * k;
     const y = Math.round(ymap(v, area, scale)) + 0.5;
-    if (view.showGrid) {
-      ctx.fillStyle = 'rgba(255,255,255,.08)';
-      for (let x = 2; x < view.width; x += 6) ctx.fillRect(x, y, 2, 1);
+    if (grid && view.showGrid) {
+      ctx.strokeStyle = 'rgba(190,210,230,.10)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(layout.plotLeft, y);
+      ctx.lineTo(layout.plotRight, y);
+      ctx.stroke();
     }
-    const label = v.toFixed(digits) + ' ' + unit;
-    const tw = ctx.measureText(label).width;
-    ctx.fillStyle = 'rgba(16,18,21,.8)';
-    ctx.fillRect(view.width - tw - 8, y - 11, tw + 6, 12);
-    ctx.fillStyle = '#9aa7b3';
-    ctx.fillText(label, view.width - 4, y - 2);
+    if (maxWidth > 0 && h >= 22) {
+      // Keep baselines inside their own track even for the outermost ticks.
+      const labelY = Math.max(area.top + 10, Math.min(area.bottom - 2, y + 3));
+      const exact = v.toFixed(digits);
+      const label = ctx.measureText(exact).width <= maxWidth ? exact : v.toPrecision(4);
+      ctx.fillStyle = color;
+      ctx.fillText(label, x, labelY, maxWidth);
+    }
   }
   ctx.textAlign = 'left';
 }
 
-function drawSeries(cols, area, scale, which, color) {
+function drawSeries(cols, area, scale, which, color, layout) {
   const minA = which === 'u' ? cols.minU : cols.minI;
   const maxA = which === 'u' ? cols.maxU : cols.maxI;
   const meanA = which === 'u' ? cols.meanU : cols.meanI;
   const k = which === 'u' ? calib.k_bus_mv_per_code : calib.k_shunt_ma_per_code;
   const n = cols.columns;
+  const colWidth = layout.plotWidth / Math.max(1, n);
+  const xAt = (c) => layout.plotLeft + (c + 0.5) * colWidth;
 
   if (view.showRange && cols.step > 1) {
     ctx.beginPath();
@@ -1418,12 +1716,12 @@ function drawSeries(cols, area, scale, which, color) {
     for (let c = 0; c < n; c++) {
       if (!cols.count[c]) continue;
       const y = ymap(minA[c] * k, area, scale);
-      if (!started) { ctx.moveTo(c + 0.5, y); started = true; }
-      else ctx.lineTo(c + 0.5, y);
+      if (!started) { ctx.moveTo(xAt(c), y); started = true; }
+      else ctx.lineTo(xAt(c), y);
     }
     for (let c = n - 1; c >= 0; c--) {
       if (!cols.count[c]) continue;
-      ctx.lineTo(c + 0.5, ymap(maxA[c] * k, area, scale));
+      ctx.lineTo(xAt(c), ymap(maxA[c] * k, area, scale));
     }
     if (started) {
       ctx.closePath();
@@ -1441,8 +1739,8 @@ function drawSeries(cols, area, scale, which, color) {
   for (let c = 0; c < n; c++) {
     if (!cols.count[c]) continue;
     const y = ymap(meanA[c] * k, area, scale);
-    if (!started) { ctx.moveTo(c + 0.5, y); started = true; }
-    else ctx.lineTo(c + 0.5, y);
+    if (!started) { ctx.moveTo(xAt(c), y); started = true; }
+    else ctx.lineTo(xAt(c), y);
   }
   ctx.stroke();
 
@@ -1451,149 +1749,233 @@ function drawSeries(cols, area, scale, which, color) {
     ctx.fillStyle = color;
     for (let c = 0; c < n; c++) {
       if (!cols.count[c]) continue;
-      const x = Math.round(c + 0.5);
+      const x = Math.round(xAt(c));
       const y = Math.round(ymap(meanA[c] * k, area, scale));
       ctx.fillRect(x - radius, y - radius, radius * 2 + 1, radius * 2 + 1);
     }
   }
 }
 
-function drawDio(cols, area) {
+function drawDio(cols, area, layout) {
+  if (!area) return;
   const laneH = (area.bottom - area.top) / 8;
-  ctx.font = '9px Consolas, monospace';
+  const colWidth = layout.plotWidth / Math.max(1, cols.columns);
+  ctx.font = Math.min(10, Math.max(6, Math.floor(laneH))) + 'px Consolas, monospace';
   for (let bit = 0; bit < 8; bit++) {
     const mask = 1 << bit;
     const top = area.top + bit * laneH;
-    const yHigh = top + laneH * 0.18;
-    const yLow = top + laneH * 0.82;
-    ctx.strokeStyle = '#252b33';
+    const yHigh = top + laneH * 0.23;
+    const yLow = top + laneH * 0.77;
+    if (bit % 2 === 0) {
+      ctx.fillStyle = 'rgba(190,210,230,.035)';
+      ctx.fillRect(layout.plotLeft, top, layout.plotWidth, laneH);
+    }
+    ctx.strokeStyle = 'rgba(190,210,230,.12)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(0, Math.round(top) + 0.5);
-    ctx.lineTo(view.width, Math.round(top) + 0.5);
+    ctx.moveTo(layout.plotLeft, Math.round(top) + 0.5);
+    ctx.lineTo(layout.plotRight, Math.round(top) + 0.5);
     ctx.stroke();
-    ctx.fillStyle = '#81909e';
-    ctx.fillText('D' + bit, 3, top + laneH - 2);
+    ctx.fillStyle = '#94a4b2';
+    if (laneH >= 5) ctx.fillText('D' + bit, 5, top + laneH * 0.78);
 
-    ctx.strokeStyle = '#62d896';
+    ctx.strokeStyle = '#64d8ff';
+    ctx.lineWidth = 1;
     ctx.beginPath();
     let haveRun = false;
     let lastOn = false;
-    let lastX = 0;
     for (let c = 0; c < cols.columns; c++) {
       if (!cols.count[c]) { haveRun = false; continue; }
+      const x = layout.plotLeft + c * colWidth;
       const exact = cols.step <= 1 && cols.dioExact && cols.dioExactValid[c];
       const changed = !exact && (cols.dioChangedMask[c] & mask);
       if (changed) {
         haveRun = false;
-        ctx.fillStyle = (cols.dioAnd[c] & mask) ? '#62d896'
-          : ((cols.dioOr[c] & mask) ? '#79dfff' : '#336348');
-        ctx.fillRect(c, top + laneH * 0.35, 1, Math.max(2, laneH * 0.3));
+        ctx.fillStyle = '#64d8ff';
+        ctx.fillRect(x, yHigh, Math.max(1, colWidth), Math.max(1, yLow - yHigh));
         continue;
       }
       const on = exact ? ((cols.dioExact[c] & mask) !== 0) : ((cols.dioOr[c] & mask) !== 0);
       const y = on ? yHigh : yLow;
-      if (!haveRun) {
-        ctx.moveTo(c + 0.5, y);
-        haveRun = true;
-      } else {
-        if (lastOn !== on) ctx.lineTo(c + 0.5, lastOn ? yHigh : yLow);
-        ctx.lineTo(c + 1.5, y);
-      }
+      if (!haveRun) ctx.moveTo(x, y);
+      else if (lastOn !== on) ctx.lineTo(x, y);
+      ctx.lineTo(x + colWidth, y);
+      haveRun = true;
       lastOn = on;
-      lastX = c;
     }
-    if (haveRun) ctx.lineTo(lastX + 1.5, lastOn ? yHigh : yLow);
     ctx.stroke();
   }
+  ctx.strokeStyle = 'rgba(190,210,230,.12)';
+  ctx.beginPath();
+  ctx.moveTo(layout.plotLeft, area.bottom - 0.5);
+  ctx.lineTo(layout.plotRight, area.bottom - 0.5);
+  ctx.stroke();
 }
 
-function drawTimeAxis(range, y) {
+function timeStep(range, layout) {
+  const span = Math.max(1e-9, (range.to - range.from) / pps());
+  const targets = [0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05,
+    0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800];
+  const maxTicks = Math.max(2, Math.min(10, Math.floor(layout.plotWidth / 70)));
+  for (const step of targets) if (span / step <= maxTicks) return step;
+  return targets[targets.length - 1];
+}
+
+function forEachTimeTick(range, layout, fn) {
   const p = pps();
   const start = range.from / p;
   const end = range.to / p;
-  const span = Math.max(1e-9, end - start);
-  const targets = [0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05,
-    0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800];
-  let step = targets[targets.length - 1];
-  for (const t of targets) if (span / t <= 9) { step = t; break; }
-  ctx.font = '10px Consolas, monospace';
-  ctx.textAlign = 'center';
-  for (let t = Math.ceil(start / step) * step; t <= end + 1e-12; t += step) {
-    const x = Math.round((t * p - range.from) / (range.to - range.from) * view.width) + 0.5;
-    ctx.strokeStyle = 'rgba(255,255,255,.045)';
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, view.height * 0.68);
-    ctx.stroke();
-    const label = step < 1 ? t.toFixed(step < 0.01 ? 4 : 3) + ' с' : t.toFixed(step < 10 ? 1 : 0) + ' с';
-    const tw = ctx.measureText(label).width;
-    ctx.fillStyle = 'rgba(16,18,21,.85)';
-    ctx.fillRect(x - tw / 2 - 3, y - 9, tw + 6, 12);
-    ctx.fillStyle = '#9aa7b3';
-    ctx.fillText(label, x, y + 1);
+  const step = timeStep(range, layout);
+  for (let t = Math.ceil(start / step) * step; t <= end + step * 1e-9; t += step) {
+    const x = layout.plotLeft + (t * p - range.from) / Math.max(1, range.to - range.from) * layout.plotWidth;
+    fn(t, x, step);
   }
+}
+
+function drawTimeGrid(range, layout) {
+  if (!view.showGrid) return;
+  ctx.strokeStyle = 'rgba(190,210,230,.07)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  forEachTimeTick(range, layout, (t, x) => {
+    ctx.moveTo(Math.round(x) + 0.5, layout.plotTop);
+    ctx.lineTo(Math.round(x) + 0.5, layout.axisTop);
+  });
+  ctx.stroke();
+}
+
+function drawTimeAxis(range, layout) {
+  const y = layout.axisTop;
+  ctx.fillStyle = '#0c1219';
+  ctx.fillRect(0, y, layout.width, Math.max(0, layout.overviewTop - y));
+  ctx.strokeStyle = '#35414d';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(layout.plotLeft, y + 8.5);
+  ctx.lineTo(layout.plotRight, y + 8.5);
+  ctx.stroke();
+  if (layout.overviewTop - y < 24) return;
+  ctx.font = '11px Consolas, monospace';
+  ctx.textAlign = 'center';
+  forEachTimeTick(range, layout, (t, x, step) => {
+    ctx.strokeStyle = '#72808d';
+    ctx.beginPath();
+    ctx.moveTo(Math.round(x) + 0.5, y + 7);
+    ctx.lineTo(Math.round(x) + 0.5, y + 11);
+    ctx.stroke();
+    const digits = Math.max(0, -Math.floor(Math.log10(step)));
+    const label = t.toFixed(digits) + ' с';
+    const tw = ctx.measureText(label).width;
+    ctx.fillStyle = '#0c1219';
+    ctx.fillRect(x - tw / 2 - 3, y + 12, tw + 6, 12);
+    ctx.fillStyle = '#bdc8d2';
+    ctx.fillText(label, x, y + 22);
+  });
   ctx.textAlign = 'left';
 }
 
-function drawOverview(range, area) {
-  ctx.fillStyle = '#0b0d10';
-  ctx.fillRect(0, area.top, view.width, area.bottom - area.top);
-  if (!store || !store.length) return;
-  const cols = store.buildColumns(store.startAbs, store.endAbs, Math.max(2, Math.floor(view.width / 2)));
-  let lo = Infinity, hi = -Infinity;
-  const k = calib.k_bus_mv_per_code;
-  for (let c = 0; c < cols.columns; c++) {
-    if (!cols.count[c]) continue;
-    lo = Math.min(lo, cols.minU[c] * k);
-    hi = Math.max(hi, cols.maxU[c] * k);
-  }
-  if (Number.isFinite(lo)) {
-    const span = Math.max(1e-9, hi - lo);
-    ctx.strokeStyle = '#4fa3ff';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    const pw = view.width / cols.columns;
+function drawOverview(range, layout) {
+  const area = layout.overviewArea;
+  ctx.fillStyle = '#101923';
+  ctx.fillRect(0, area.top, layout.width, area.bottom - area.top);
+  ctx.strokeStyle = '#26333f';
+  ctx.beginPath();
+  ctx.moveTo(0, area.top + 0.5);
+  ctx.lineTo(layout.width, area.top + 0.5);
+  ctx.stroke();
+  if (store && store.length) {
+    const cols = store.buildColumns(store.startAbs, store.endAbs, Math.max(2, Math.floor(layout.plotWidth / 2)));
+    let lo = Infinity, hi = -Infinity;
+    const k = calib.k_bus_mv_per_code;
     for (let c = 0; c < cols.columns; c++) {
       if (!cols.count[c]) continue;
-      const y0 = area.bottom - (cols.minU[c] * k - lo) / span * (area.bottom - area.top);
-      const y1 = area.bottom - (cols.maxU[c] * k - lo) / span * (area.bottom - area.top);
-      ctx.moveTo(c * pw + 0.5, y0);
-      ctx.lineTo(c * pw + 0.5, y1);
+      lo = Math.min(lo, cols.minU[c] * k);
+      hi = Math.max(hi, cols.maxU[c] * k);
     }
-    ctx.stroke();
+    if (Number.isFinite(lo)) {
+      const span = Math.max(1e-9, hi - lo);
+      const pw = layout.plotWidth / cols.columns;
+      const top = area.top + 4;
+      const bottom = area.bottom - 3;
+      ctx.strokeStyle = 'rgba(246,211,101,.72)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let c = 0; c < cols.columns; c++) {
+        if (!cols.count[c]) continue;
+        const y0 = bottom - (cols.minU[c] * k - lo) / span * (bottom - top);
+        const y1 = bottom - (cols.maxU[c] * k - lo) / span * (bottom - top);
+        const x = layout.plotLeft + c * pw + pw * 0.5;
+        ctx.moveTo(x, y0);
+        ctx.lineTo(x, y1);
+      }
+      ctx.stroke();
+    }
   }
-  const total = Math.max(1, store.endAbs - store.startAbs);
-  const x0 = (range.from - store.startAbs) / total * view.width;
-  const x1 = (range.to - store.startAbs) / total * view.width;
-  ctx.strokeStyle = '#4fa3ff';
-  ctx.strokeRect(Math.max(0, x0) + 0.5, area.top + 0.5, Math.max(2, x1 - Math.max(0, x0) - 1), area.bottom - area.top - 1);
-  ctx.fillStyle = '#778592';
+  const total = Math.max(1, store ? store.endAbs - store.startAbs : 1);
+  const start = store ? store.startAbs : 0;
+  const x0 = layout.plotLeft + (range.from - start) / total * layout.plotWidth;
+  const x1 = layout.plotLeft + (range.to - start) / total * layout.plotWidth;
+  const left = Math.max(layout.plotLeft, Math.min(layout.plotRight, x0));
+  const right = Math.max(left, Math.min(layout.plotRight, x1));
+  ctx.fillStyle = 'rgba(246,211,101,.08)';
+  ctx.fillRect(left, area.top + 2, Math.max(0, right - left), Math.max(1, area.bottom - area.top - 4));
+  ctx.strokeStyle = '#f6d365';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(left + 0.5, area.top + 2.5, Math.max(1, right - left - 1), Math.max(1, area.bottom - area.top - 5));
+  ctx.fillStyle = '#9aaab8';
   ctx.font = '10px Consolas, monospace';
-  ctx.fillText('обзор', 4, area.bottom - 3);
+  ctx.fillText('обзор', 4, area.top + (area.bottom - area.top) / 2 + 3);
 }
 
-function drawUartMarkers(range, area) {
+function drawUartMarkers(range, layout) {
   if (!uart.count || !store) return;
-  const draw = [];
-  const result = uart.forEachInRange(range.from, range.to, (abs, t, logical, idx, total) => {
-    draw.push({ abs, t, logical });
-  }, 250);
-  if (!draw.length) return;
-  ctx.strokeStyle = 'rgba(197,133,255,.55)';
+  const y0 = layout.axisTop + 1;
+  const y1 = layout.axisTop + 7;
+  ctx.font = '10px Consolas, monospace';
+  ctx.fillStyle = '#b894ff';
+  ctx.fillText('UART', 5, y1 + 6);
+  ctx.strokeStyle = '#b894ff';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  for (const m of draw) {
-    const x = Math.round((m.abs - range.from) / Math.max(1, range.to - range.from) * view.width) + 0.5;
-    ctx.moveTo(x, area.top);
-    ctx.lineTo(x, area.bottom);
-  }
+  uart.forEachInRange(range.from, Math.ceil(range.to) - 1, (abs) => {
+    const x = layout.plotLeft + (abs - range.from) / Math.max(1, range.to - range.from) * layout.plotWidth;
+    ctx.moveTo(Math.round(x) + 0.5, y0);
+    ctx.lineTo(Math.round(x) + 0.5, y1);
+  }, Math.max(1, Math.min(800, Math.floor(layout.plotWidth))));
   ctx.stroke();
-  if (result.total > result.visited) {
-    ctx.fillStyle = '#c585ff';
-    ctx.font = '10px Consolas, monospace';
-    ctx.fillText('UART: ' + result.total + ' пакетов (показаны не все)', 6, area.top + 11);
-  }
+}
+
+function drawSelectedUart(range, layout) {
+  if (view.selectedUartAbs === null || view.selectedUartAbs === undefined) return;
+  const abs = Number(view.selectedUartAbs);
+  if (!Number.isFinite(abs) || abs < range.from || abs >= range.to || abs < store.startAbs || abs >= store.endAbs) return;
+  const x = layout.plotLeft + (abs - range.from) / Math.max(1, range.to - range.from) * layout.plotWidth;
+  ctx.strokeStyle = 'rgba(7,12,18,.9)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x, layout.plotTop);
+  ctx.lineTo(x, layout.axisTop);
+  ctx.stroke();
+  ctx.strokeStyle = '#f2eaff';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(Math.round(x) + 0.5, layout.plotTop);
+  ctx.lineTo(Math.round(x) + 0.5, layout.axisTop);
+  ctx.stroke();
+
+  if (layout.plotTop < 17) return;
+  const label = 'UART · ' + (abs / pps()).toFixed(4) + ' с';
+  ctx.font = '10px Consolas, monospace';
+  const w = ctx.measureText(label).width + 10;
+  const left = Math.max(layout.plotLeft, Math.min(layout.plotRight - w, x - w / 2));
+  ctx.fillStyle = '#201a2c';
+  ctx.fillRect(left, 2, w, 15);
+  ctx.strokeStyle = '#b894ff';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(left + 0.5, 2.5, Math.max(1, w - 1), 14);
+  ctx.fillStyle = '#f2eaff';
+  ctx.textAlign = 'left';
+  ctx.fillText(label, left + 5, 13);
 }
 
 function ensureCanvas() {
@@ -1620,64 +2002,56 @@ function renderFrame(extra = {}) {
   }
   clampViewport();
   const range = currentRange();
+  const layout = chartLayout();
   const t0 = C.now();
   const cols = range.to > range.from
-    ? store.buildColumns(range.from, range.to, Math.max(2, Math.floor(view.width)))
+    ? store.buildColumns(range.from, range.to, Math.max(2, Math.floor(layout.plotWidth)))
     : null;
   const t1 = C.now();
 
-  ctx.fillStyle = '#101215';
-  ctx.fillRect(0, 0, view.width, view.height);
-  const h = view.height;
-  const panel = { top: 0, bottom: h * 0.66 };
-  const uArea = view.overlay ? panel : { top: 0, bottom: h * 0.305 };
-  const iArea = view.overlay ? null : { top: h * 0.345, bottom: h * 0.66 };
-  const dioArea = { top: h * 0.68, bottom: h * 0.875 };
-  const overviewArea = { top: h * 0.905, bottom: h };
-  const divider = h * 0.325;
-
-  ctx.strokeStyle = '#262c34';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(0.5, panel.bottom - 0.5);
-  ctx.lineTo(view.width - 0.5, panel.bottom - 0.5);
-  if (iArea) {
-    ctx.moveTo(0.5, Math.round(divider) + 0.5);
-    ctx.lineTo(view.width - 0.5, Math.round(divider) + 0.5);
-  }
-  ctx.stroke();
-
-  if (!cols || !cols.count.some((v) => v > 0)) {
-    ctx.fillStyle = '#93a0ac';
-    ctx.font = '13px "Segoe UI", sans-serif';
-    ctx.fillText(store.length ? 'в окне нет данных' : 'нет данных — подключите прибор или откройте .ppv2/.pprec',
-      12, 24);
-  } else {
+  ctx.fillStyle = '#0c1219';
+  ctx.fillRect(0, 0, layout.width, layout.height);
+  ctx.fillStyle = '#0e1620';
+  ctx.fillRect(layout.plotLeft, layout.plotTop, layout.plotWidth, Math.max(0, layout.axisTop - layout.plotTop));
+  const hasData = !!cols && cols.count.some((v) => v > 0);
+  if (hasData) {
     const scales = computeScales(cols);
+    drawTimeGrid(range, layout);
     if (view.overlay) {
-      const scale = { a: Math.min(scales.u.a, scales.i.a), b: Math.max(scales.u.b, scales.i.b) };
-      drawGrid(uArea, scale, '', 2);
-      drawSeries(cols, uArea, scale, 'u', '#4fa3ff');
-      drawSeries(cols, uArea, scale, 'i', '#ffb04f');
-      ctx.fillStyle = '#9aa7b3';
+      const area = layout.overlayArea;
+      drawScaleGuides(area, scales.i, layout, { left: true, color: '#a2ddb6' });
+      drawScaleGuides(area, scales.u, layout, { grid: false, color: '#dfcc95' });
+      drawSeries(cols, area, scales.i, 'i', '#76e39c', layout);
+      drawSeries(cols, area, scales.u, 'u', '#f6d365', layout);
       ctx.font = '11px Consolas, monospace';
-      ctx.fillText('U (мВ) + I (мА), общая шкала', 8, 13);
+      ctx.fillStyle = '#76e39c';
+      ctx.fillText('I · мА', 4, 13);
+      ctx.fillStyle = '#f6d365';
+      ctx.textAlign = 'right';
+      ctx.fillText('U · мВ', layout.width - 4, 13);
+      ctx.textAlign = 'left';
     } else {
-      drawGrid(uArea, scales.u, 'мВ', 1);
-      drawGrid(iArea, scales.i, 'мА', 4);
-      drawSeries(cols, uArea, scales.u, 'u', '#4fa3ff');
-      drawSeries(cols, iArea, scales.i, 'i', '#ffb04f');
+      drawScaleGuides(layout.iArea, scales.i, layout, { color: '#a2ddb6' });
+      drawScaleGuides(layout.uArea, scales.u, layout, { color: '#dfcc95' });
+      drawSeries(cols, layout.iArea, scales.i, 'i', '#76e39c', layout);
+      drawSeries(cols, layout.uArea, scales.u, 'u', '#f6d365', layout);
       ctx.font = '11px Consolas, monospace';
-      ctx.fillStyle = '#4fa3ff';
-      ctx.fillText('U ' + scales.u.a.toFixed(1) + '…' + scales.u.b.toFixed(1) + ' мВ', 8, 13);
-      ctx.fillStyle = '#ffb04f';
-      ctx.fillText('I ' + scales.i.a.toFixed(4) + '…' + scales.i.b.toFixed(4) + ' мА', 8, iArea.top + 13);
+      ctx.fillStyle = '#76e39c';
+      ctx.fillText('I · мА', 4, layout.iArea.top + 12, Math.max(1, layout.plotLeft - 7));
+      ctx.fillStyle = '#f6d365';
+      ctx.fillText('U · мВ', 4, layout.uArea.top + 12, Math.max(1, layout.plotLeft - 7));
     }
-    drawTimeAxis(range, divider);
-    if (view.showDio) drawDio(cols, dioArea);
-    drawUartMarkers(range, panel);
+  } else if (store.length) {
+    ctx.fillStyle = '#aab8c5';
+    ctx.font = '13px "Segoe UI", sans-serif';
+    ctx.fillText('В окне нет данных', layout.plotLeft + 8, layout.plotTop + 20);
   }
-  drawOverview(range, overviewArea);
+
+  if (layout.dioArea && cols) drawDio(cols, layout.dioArea, layout);
+  drawSelectedUart(range, layout);
+  drawTimeAxis(range, layout);
+  drawUartMarkers(range, layout);
+  drawOverview(range, layout);
 
   const t2 = C.now();
   const bitmap = canvas.transferToImageBitmap();
@@ -1700,6 +2074,14 @@ function renderFrame(extra = {}) {
       follow: vp.follow,
       exact: !!cols && cols.step <= 1,
       dots: !!cols && view.showPoints && cols.step <= 0.5,
+      layout: {
+        width: layout.width,
+        height: layout.height,
+        plotLeft: layout.plotLeft,
+        plotWidth: layout.plotWidth,
+        axisTop: layout.axisTop,
+        overviewTop: layout.overviewTop,
+      },
     },
   }, [bitmap]);
 }
@@ -1773,20 +2155,25 @@ function uartQuery(m) {
     for (let logical = start; logical < end && scanned < cap; logical++, scanned++) {
       const idx = uart.metaIndex(logical);
       const bytes = uart.read(logical, true);
-      let text = '';
-      if (mode === 'hex') text = C.bytesToHex(bytes);
-      else {
-        text = decoder.decode(bytes).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '.');
-      }
-      if (text.toLowerCase().includes(lower)) {
+      const searchable = mode === 'hex'
+        ? C.bytesToHex(bytes)
+        : decoder.decode(bytes).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '.');
+      if (searchable.toLowerCase().includes(lower)) {
+        // Bound each search result sent to the UI, including imported files with large packets.
+        const detailLimit = 1024;
+        const snippet = bytes.subarray(0, detailLimit);
+        const detail = decoder.decode(snippet);
+        const suffix = bytes.length > detailLimit ? '…' : '';
         items.push({
           logical,
           abs: uart.abs[idx],
           t: uart.time[idx],
           len: bytes.length,
           flags: uart.flags[idx],
-          text: text.slice(0, 500),
-          hex: C.bytesToHex(bytes, 80),
+          text: detail.slice(0, 240).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '.'),
+          hex: C.bytesToHex(snippet, 80),
+          fullText: detail + suffix,
+          fullHex: C.bytesToHex(snippet) + suffix,
         });
         matched++;
         if (items.length >= limit) break;
@@ -3238,6 +3625,8 @@ const state = {
   device: {},
   stats: null,
   lastFrame: null,
+  lastError: '',
+  pointerOnPlot: false,
   follow: false,
   source: 'live',
   pending: new Map(),
@@ -3278,7 +3667,11 @@ function log(text, cls = '') {
   while ($('log').childElementCount > 300) $('log').firstChild.remove();
   $('log').scrollTop = $('log').scrollHeight;
 }
-const logErr = (t) => log(t, 'err');
+function logErr(text) {
+  log(text, 'err');
+  state.lastError = text;
+  updateWarnings();
+}
 const fmt = (v, d = 2) => (v === null || v === undefined || !Number.isFinite(v) ? '—' : v.toFixed(d));
 const hex2 = (v) => (v & 255).toString(16).toUpperCase().padStart(2, '0');
 const int = (v) => Math.round(v || 0).toLocaleString('ru-RU');
@@ -3287,7 +3680,7 @@ const mib = (v) => (v / 1048576).toFixed(2) + ' МиБ';
 function waitForWorker(type, timeoutMs = 8000) {
   if (state.workerWaiters.has(type)) return Promise.reject(new Error('уже ожидается ' + type));
   return new Promise((resolve, reject) => {
-    const waiter = { resolve, timer: setTimeout(() => {
+    const waiter = { resolve, reject, timer: setTimeout(() => {
       state.workerWaiters.delete(type);
       reject(new Error('таймаут Worker: ' + type));
     }, timeoutMs) };
@@ -3349,8 +3742,9 @@ function onDeviceFrame(cmd, payload) {
   if (cmd === CMD.VER && p.length >= 4) {
     state.device.dev_id = p[0] | (p[1] << 8);
     state.device.ver = p[2] | (p[3] << 8);
-    $('devInfo').textContent = 'DevID 0x' + state.device.dev_id.toString(16)
-      + ', Ver 0x' + state.device.ver.toString(16);
+    const label = 'DevID 0x' + state.device.dev_id.toString(16) + ', Ver 0x' + state.device.ver.toString(16);
+    $('devInfo').textContent = $('devInfo').title = label;
+    $('butConnect').title = label;
   }
   const w = state.pending.get(cmd & 0x7F);
   if (w) {
@@ -3390,7 +3784,10 @@ async function connect() {
     state.reader = state.port.readable.getReader();
     state.reading = true;
     $('butConnect').textContent = 'Отключить';
-    $('butStart').disabled = state.hardwareStopUnconfirmed;
+    $('devInfo').textContent = $('devInfo').title = 'порт открыт';
+    $('devInfo').hidden = false;
+    state.lastError = '';
+    updateCaptureControls();
     log('порт открыт');
     readLoop();
     await sendCmd(new Uint8Array([0, CMD.VER]), CMD.VER);
@@ -3403,7 +3800,8 @@ async function connect() {
       const stopped = await sendCmd(new Uint8Array([1, CMD.CFG, 0]), CMD.CFG, 1500, 1);
       if (stopped && !(stopped.cmd & CMD.ERR_FLAG)) {
         state.hardwareStopUnconfirmed = false;
-        $('butStart').disabled = false;
+        state.lastError = '';
+        updateCaptureControls();
         log('прибор подтвердил остановку после переподключения; можно начинать измерение');
       } else {
         logErr('прибор не подтвердил остановку; запуск измерения заблокирован');
@@ -3439,7 +3837,9 @@ async function disconnect() {
     if (state.port) await state.port.close();
     state.port = null;
     $('butConnect').textContent = 'Подключить';
-    $('butStart').disabled = true;
+    $('butConnect').title = '';
+    $('devInfo').hidden = true;
+    updateCaptureControls();
     log('порт закрыт');
   } catch (e) {
     logErr('закрытие: ' + e);
@@ -3470,7 +3870,7 @@ function capacityForConfig() {
 }
 
 async function startRecording() {
-  if (state.opening) { logErr('��������� �������� �����'); return; }
+  if (state.opening || state.demoRunning) return;
   if (!state.port || state.starting || state.recording || state.stopping) return;
   if (state.hardwareStopUnconfirmed) { logErr('сначала переподключите прибор и подтвердите остановку'); return; }
   readConfig();
@@ -3478,10 +3878,15 @@ async function startRecording() {
     logErr('pktcnt: чётное число 2…34');
     return;
   }
-  if (state.stats?.pairs && !confirm('Начать новое измерение? Текущий буфер будет заменён.')) return;
+  if ((state.stats?.pairs || state.stats?.uartPackets) && !confirm('Начать новое измерение? Текущий буфер будет заменён.')) return;
   state.starting = true;
-  $('butStart').disabled = true;
-  setConfigDisabled(true);
+  state.source = 'live';
+  state.stats = null;
+  state.lastError = '';
+  $('stSource').textContent = 'живое измерение';
+  resetUartView();
+  clearSample();
+  updateCaptureControls();
   const capacity = capacityForConfig();
   try {
     const ready = waitForWorker('ready');
@@ -3501,13 +3906,7 @@ async function startRecording() {
     if (resp.cmd & CMD.ERR_FLAG) throw new Error('прибор отверг CFG (50 мкс требует clk ≥ 1400)');
     worker.postMessage({ type: 'start' });
     state.recording = true;
-    state.source = 'live';
-    state.follow = false;
-    $('follow').checked = false;
-    $('butStop').disabled = false;
-    $('butSave').disabled = true;
-    $('butSavePprec').disabled = true;
-    $('stSource').textContent = 'живое измерение';
+    setFollow(false);
     state.statusTimer = setInterval(() => {
       if (state.recording) sendCmd(new Uint8Array([0, CMD.STA]), CMD.STA, 900, 0);
     }, 2000);
@@ -3517,14 +3916,9 @@ async function startRecording() {
     logErr('старт: ' + e.message);
     worker.postMessage({ type: 'finish' });
     if (state.recording) await stopRecording(true);
-    $('butStart').disabled = !state.port;
-    setConfigDisabled(false);
   } finally {
     state.starting = false;
-    if (!state.recording && !state.stopping) {
-      $('butStart').disabled = !state.port || state.hardwareStopUnconfirmed;
-      setConfigDisabled(false);
-    }
+    updateCaptureControls();
   }
 }
 
@@ -3532,8 +3926,7 @@ async function stopRecording(silent = false) {
   if (!state.recording || state.stopping || state.starting) return;
   state.stopping = true;
   state.stopAcknowledged = true;
-  $('butStop').disabled = true;
-  $('butStart').disabled = true;
+  updateCaptureControls();
   clearInterval(state.statusTimer);
   try {
     const reply = await sendCmd(new Uint8Array([1, CMD.CFG, 0]), CMD.CFG, 1500, 2);
@@ -3547,43 +3940,94 @@ async function stopRecording(silent = false) {
       state.hardwareStopUnconfirmed = true;
       logErr('буфер зафиксирован, но прибор не подтвердил остановку. Переподключите прибор.');
     } else if (!silent) log('измерение остановлено и зафиксировано');
-    $('butSave').disabled = !(state.stats && state.stats.pairs);
-    $('butSavePprec').disabled = !(state.stats && state.stats.pairs);
   } catch (e) {
     logErr('остановка: ' + e.message);
   } finally {
     state.stopping = false;
-    $('butStart').disabled = !state.port || state.hardwareStopUnconfirmed;
-    $('butStop').disabled = true;
-    setConfigDisabled(false);
+    updateCaptureControls();
   }
 }
 
 // ---------------------------------------------------------------- stats/frames
+function updateWarnings() {
+  const s = state.stats;
+  const messages = [];
+  if (state.lastError) messages.push(state.lastError);
+  else if (state.hardwareStopUnconfirmed) messages.push('Прибор не подтвердил остановку');
+  if (s?.badFrames || s?.deviceErrors || s?.counters?.i2cErrors) messages.push('Ошибки кадров / прибора');
+  if (s?.seqLost || s?.uartDroppedPackets || s?.counters?.blocksDropped || s?.counters?.readsLostRing) {
+    messages.push('Потери данных');
+  } else if (s?.loss?.missingPairsUpperBound) messages.push('Возможны пропуски');
+  const text = messages.join(' · ');
+  const alert = $('statusAlert');
+  if (alert.textContent !== text) alert.textContent = alert.title = text;
+  alert.hidden = !text;
+}
+
+function updateCaptureControls() {
+  const { port, stats, recording, starting, stopping, opening, demoRunning, hardwareStopUnconfirmed, source } = state;
+  const replacing = starting || opening || demoRunning;
+  const locked = replacing || recording || stopping;
+  $('butStart').hidden = recording || stopping;
+  $('butStart').disabled = !port || locked || hardwareStopUnconfirmed;
+  $('butStop').hidden = !recording && !stopping;
+  $('butStop').disabled = starting || stopping;
+  $('butOpen').disabled = $('butDemo').disabled = $('butClear').disabled = locked;
+  $('butSave').disabled = $('butSavePprec').disabled = replacing || stopping || !stats?.pairs;
+  $('butUartJson').disabled = $('butUartCsv').disabled = replacing || stopping || !stats?.uartPackets;
+  $('emptyChart').hidden = locked || !!stats?.pairs;
+  setConfigDisabled(locked);
+
+  const status = $('runStatus');
+  const [mode, text] = stopping ? ['busy', 'Остановка']
+    : recording ? ['active', 'Запись']
+    : starting ? ['busy', 'Запуск']
+    : opening ? ['busy', 'Открытие']
+    : demoRunning ? ['busy', 'Подготовка демо']
+    : source === 'demo' ? ['ready', 'Демо']
+    : source === 'file' ? ['ready', 'Файл']
+    : stats?.pairs ? ['ready', 'Записано']
+    : port ? ['ready', 'Готов'] : ['idle', 'Ожидание'];
+  if (status.textContent !== text) {
+    status.dataset.state = mode;
+    status.textContent = text;
+  }
+  $('captureInfo').textContent = stats?.pairs && !replacing
+    ? int(captureRate(stats)) + ' пар/с · ' + fmt(captureDuration(stats), 1).replace('.', ',') + ' с'
+    : 'Нет данных';
+  updateWarnings();
+}
+
+function captureRate(s) {
+  return state.source === 'live' ? s.pairsPerSecond : s.pairs ? pps() : 0;
+}
+
+function captureDuration(s) {
+  return state.source === 'live' ? s.elapsedSeconds : s.pairs / pps();
+}
+
 function renderStats(s) {
   if (!s) return;
   state.stats = s;
   $('stPairs').textContent = int(s.pairs);
   $('stReceived').textContent = int(s.received) + ' / ' + int(s.evicted);
-  $('stRate').textContent = int(s.pairsPerSecond);
-  $('stTime').textContent = s.elapsedSeconds.toFixed(1) + ' с';
+  $('stRate').textContent = int(captureRate(s));
+  $('stTime').textContent = fmt(captureDuration(s), 1) + ' с';
   $('stMem').textContent = mib(s.storage.totalBytes) + ' (raw ' + mib(s.storage.rawBytes)
     + ' + LOD ' + (s.storage.summaryBytes / 1024).toFixed(0) + ' КиБ)';
   $('stBad').textContent = s.badFrames + ' / ' + s.deviceErrors;
   $('stUart').textContent = int(s.uartPackets) + ' / ' + int(s.uartDroppedPackets);
   $('stDio').textContent = s.lastDio === null ? '—' : '0x' + hex2(s.lastDio)
     + '  ' + (s.lastDio & 255).toString(2).padStart(8, '0');
-  if (s.loss) {
-    $('stLoss').textContent = '≤ ' + int(s.loss.missingPairsUpperBound) + ' (FIFO ' + int(s.loss.blocksDropped) + ')';
-  } else if (s.counters) {
-    $('stLoss').textContent = 'кольцо ' + int(s.counters.readsLostRing) + ', I2C ' + int(s.counters.i2cErrors);
-  } else $('stLoss').textContent = 'нет данных';
-  if (state.source !== 'file') {
-    $('butSave').disabled = s.pairs === 0;
-    $('butSavePprec').disabled = s.pairs === 0;
-    $('butUartJson').disabled = !s.uartPackets;
-    $('butUartCsv').disabled = !s.uartPackets;
-  }
+  const losses = [];
+  if (s.loss) losses.push('оценка ≤ ' + int(s.loss.missingPairsUpperBound) + ' пар');
+  if (s.counters?.blocksDropped != null) losses.push('FIFO ' + int(s.counters.blocksDropped));
+  if (s.counters?.readsLostRing != null) losses.push('кольцо ' + int(s.counters.readsLostRing));
+  if (s.counters?.i2cErrors != null) losses.push('I2C ' + int(s.counters.i2cErrors));
+  if (s.seqLost) losses.push('seq ' + int(s.seqLost));
+  $('stLoss').textContent = losses.join(' · ') || 'нет данных';
+  updateUartCount(s.uartPackets, s.uartDroppedPackets);
+  updateCaptureControls();
 }
 
 function drawFrame(m) {
@@ -3600,8 +4044,20 @@ function drawFrame(m) {
     + (s.raw ? 'raw' : 'LOD ' + s.level) + ' · ' + s.step.toFixed(2) + ' пар/px';
   $('stWindow').textContent = (s.from / pps()).toFixed(3)
     + '…' + (s.to / pps()).toFixed(3) + ' с · ' + int(s.to - s.from) + ' пар' + (s.autoAll ? ' · весь буфер' : '');
-  $('stView').textContent = s.dots ? 'точки отсчётов' : (s.exact ? 'точный уровень' : 'min/max envelope');
-  if ($('follow').checked !== s.follow) $('follow').checked = s.follow;
+  $('stView').textContent = s.dots ? 'точки отсчётов' : (s.exact ? 'точный уровень' : 'min/max');
+}
+
+function displaySample(sample) {
+  $('curT').textContent = 't ' + (sample ? fmt(sample.timeSeconds, 4) + ' с' : '—');
+  $('curI').textContent = 'I ' + (sample ? fmt(sample.i_mA, 4) + ' мА' : '—');
+  $('curU').textContent = 'U ' + (sample ? fmt(sample.u_mV, 2) + ' мВ' : '—');
+  $('curDio').textContent = 'DIO ' + (sample ? '0x' + hex2(sample.dio) : '—');
+  $('curT').title = sample ? 'Пара ' + int(sample.pair) : '';
+}
+
+function clearSample() {
+  state.pointerOnPlot = false;
+  displaySample(null);
 }
 
 function pps() {
@@ -3618,7 +4074,7 @@ function renderMetrics(m) {
   $('mwPairs').textContent = int(w.pairs);
   $('mwU').textContent = w.minU === null ? '—' : fmt(w.minU * kU, 1) + ' … ' + fmt(w.maxU * kU, 1) + ' мВ';
   $('mwI').textContent = w.minI === null ? '—' : fmt(w.minI * kI, 4) + ' … ' + fmt(w.maxI * kI, 4) + ' мА';
-  $('mwAvg').textContent = w.avgU === null ? 'по кнопке' : fmt(w.avgU * kU, 1) + ' мВ / ' + fmt(w.avgI * kI, 4) + ' мА';
+  $('mwAvg').textContent = w.avgU === null ? '—' : fmt(w.avgU * kU, 1) + ' мВ / ' + fmt(w.avgI * kI, 4) + ' мА';
   $('mwDio').textContent = '0x' + hex2(w.dioOr) + ', смен ' + int(w.dioChanges);
   const a = m.all;
   $('maU').textContent = a.minU === null ? '—' : fmt(a.minU * kU, 1) + ' … ' + fmt(a.maxU * kU, 1) + ' мВ';
@@ -3626,6 +4082,37 @@ function renderMetrics(m) {
 }
 
 // ---------------------------------------------------------------- UART UI
+function setUartOpen(open) {
+  $('uartPanel').hidden = !open;
+  const toggle = $('butUartToggle');
+  toggle.setAttribute('aria-expanded', String(open));
+  toggle.setAttribute('aria-label', open ? 'Скрыть панель UART' : 'Показать панель UART');
+  if (open) renderUartList($('uartAuto').checked && !state.uartQueryActive && !state.selectedUart);
+}
+
+function updateUartCount(packets, dropped) {
+  const count = $('uartCount');
+  count.textContent = int(packets);
+  count.hidden = !packets;
+  $('uartInfo').textContent = 'пакетов ' + int(packets) + (dropped ? ', потеряно ' + int(dropped) : '');
+}
+
+function resetUartView() {
+  state.uartRecent = [];
+  state.uartItems = state.uartRecent;
+  state.uartQueryActive = false;
+  state.uartQueryText = '';
+  state.uartNext = 0;
+  state.selectedUart = null;
+  $('uartSearch').value = '';
+  $('uartSelected').hidden = true;
+  $('uartSelected').textContent = $('uartQueryStatus').textContent = '';
+  $('butUartMore').disabled = $('butUartMore').hidden = true;
+  $('uartList').scrollTop = 0;
+  updateUartCount(0, 0);
+  renderUartList(false);
+}
+
 function appendUartBatch(m) {
   const all = new Uint8Array(m.buffer);
   for (const it of m.items) {
@@ -3649,27 +4136,29 @@ function appendUartBatch(m) {
     state.uartItems = state.uartRecent;
     renderUartList($('uartAuto').checked);
   }
-  $('uartInfo').textContent = 'пакетов ' + int(m.totalPackets)
-    + (m.droppedPackets ? ', потеряно ' + int(m.droppedPackets) : '');
+  updateUartCount(m.totalPackets, m.droppedPackets);
 }
 
 function renderUartList(stickBottom = false) {
+  if ($('uartPanel').hidden) return;
   const list = $('uartList');
   const spacer = $('uartSpacer');
+  const active = document.activeElement;
+  const focusIndex = spacer.contains(active) ? active.dataset.index : null;
   const rowH = 27;
   spacer.style.height = Math.max(1, state.uartItems.length * rowH) + 'px';
   if (stickBottom) list.scrollTop = list.scrollHeight;
   const visible = Math.ceil(list.clientHeight / rowH) + 2;
   const start = Math.max(0, Math.floor(list.scrollTop / rowH) - 1);
   const end = Math.min(state.uartItems.length, start + visible + 2);
-  // Remove old rows, keep the spacer.
-  for (const el of [...list.children]) if (el !== spacer) el.remove();
   spacer.textContent = '';
   for (let k = start; k < end; k++) {
     const it = state.uartItems[k];
     const row = document.createElement('button');
     row.type = 'button';
-    row.className = 'uart-row' + (state.selectedUart === it ? ' selected' : '');
+    const selected = state.selectedUart === it;
+    row.className = 'uart-row' + (selected ? ' selected' : '');
+    row.setAttribute('aria-pressed', String(selected));
     row.style.top = (k * rowH) + 'px';
     row.dataset.index = String(k);
     const time = document.createElement('span');
@@ -3684,6 +4173,7 @@ function renderUartList(stickBottom = false) {
     len.textContent = String(it.len);
     row.append(time, preview, len);
     spacer.appendChild(row);
+    if (row.dataset.index === focusIndex) row.focus({ preventScroll: true });
   }
   if (!state.uartItems.length) {
     const empty = document.createElement('div');
@@ -3697,36 +4187,41 @@ function selectUart(index) {
   const it = state.uartItems[index];
   if (!it) return;
   state.selectedUart = it;
-  $('uartSelected').textContent = 't=' + it.t.toFixed(6) + ' с · abs=' + int(it.abs)
-    + ' · ' + it.len + ' байт' + (it.flags ? ' · flags=0x' + hex2(it.flags) : '') + '\n'
-    + it.fullText + '\nHEX: ' + it.fullHex;
+  const s = state.stats;
+  const range = s && it.abs >= s.absoluteStart && it.abs < s.absoluteEnd ? rangeCenteredAt(it.abs) : null;
+  const detail = $('uartSelected');
+  detail.textContent = 't=' + it.t.toFixed(6) + ' с · отсчёт ' + int(it.abs) + ' · ' + it.len + ' Б'
+    + (it.flags ? ' · flags=0x' + hex2(it.flags) : '')
+    + (s && !range ? '\nАналоговый отсчёт вне буфера' : '')
+    + '\n' + it.fullText.trimEnd() + '\nHEX: ' + it.fullHex.replace(/([0-9a-f]{2})(?=[0-9a-f])/gi, '$1 ');
+  detail.hidden = false;
+  detail.scrollTop = 0;
   renderUartList(false);
-  const p = pps();
-  const st = state.stats;
-  const min = st ? st.absoluteStart : 0;
-  const max = st ? st.absoluteEnd : it.abs + p;
-  const oldSpan = state.lastFrame && !state.lastFrame.autoAll
-    ? state.lastFrame.to - state.lastFrame.from : Math.round(p * 0.5);
-  const span = Math.max(8, Math.min(oldSpan, max - min || oldSpan));
-  let from = it.abs - span / 2;
-  from = Math.max(min, Math.min(from, max - span));
-  state.follow = false;
-  $('follow').checked = false;
-  worker.postMessage({ type: 'viewport', follow: false, autoAll: false, setRange: [from, from + span] });
+  if (range) setFollow(false);
+  queueViewport({ view: { selectedUartAbs: it.abs }, ...(range ? { follow: false, setRange: range } : {}) });
 }
 
 function runUartQuery(fromLogical = 0) {
   const query = $('uartSearch').value;
+  const mode = $('uartSearchMode').value;
+  if (query !== state.uartQueryText || mode !== state.uartQueryMode) fromLogical = 0;
   state.uartQueryText = query;
-  state.uartQueryMode = $('uartSearchMode').value;
+  state.uartQueryMode = mode;
+  $('butUartMore').disabled = $('butUartMore').hidden = true;
   if (!query) {
     state.uartQueryActive = false;
     state.uartItems = state.uartRecent;
+    state.uartNext = 0;
     $('uartQueryStatus').textContent = '';
-    renderUartList(true);
+    renderUartList($('uartAuto').checked);
     return;
   }
+  if (!fromLogical) {
+    state.uartItems = [];
+    $('uartList').scrollTop = 0;
+  }
   state.uartQueryActive = true;
+  $('uartQueryStatus').textContent = 'Поиск…';
   worker.postMessage({
     type: 'uart-query',
     query,
@@ -3737,17 +4232,7 @@ function runUartQuery(fromLogical = 0) {
 }
 
 function showUartQuery(m) {
-  if (m.fromLogical === undefined) {
-    // no-op; worker echoes via nextLogical below
-  }
-  const existing = m.query === state.uartQueryText && m.mode === state.uartQueryMode;
-  if (!existing) return;
-  const requestFrom = m.nextLogical - m.scanned;
-  if (requestFrom > 0 && state.uartItems !== state.uartRecent) {
-    // append next page
-  } else {
-    state.uartItems = [];
-  }
+  if (!state.uartQueryActive || m.query !== state.uartQueryText || m.mode !== state.uartQueryMode) return;
   for (const it of m.items) {
     state.uartItems.push({
       logical: it.logical,
@@ -3757,14 +4242,14 @@ function showUartQuery(m) {
       flags: it.flags,
       text: it.text,
       hex: it.hex,
-      fullText: it.text,
-      fullHex: it.hex,
+      fullText: it.fullText,
+      fullHex: it.fullHex,
     });
   }
   state.uartNext = m.nextLogical;
-  $('butUartMore').disabled = m.nextLogical >= m.total;
-  $('uartQueryStatus').textContent = 'найдено в просмотренном: ' + m.matched + '; пакетов: '
-    + m.scanned + '; следующий logical=' + m.nextLogical + ' / ' + m.total;
+  $('butUartMore').disabled = $('butUartMore').hidden = m.nextLogical >= m.total;
+  $('uartQueryStatus').textContent = 'Найдено: ' + int(state.uartItems.length)
+    + ' · просмотрено ' + int(m.nextLogical) + ' из ' + int(m.total);
   renderUartList(false);
 }
 
@@ -3786,14 +4271,15 @@ function queueViewport(msg) {
 
 function viewState() {
   return {
-    width: Math.max(200, Math.round(canvas.clientWidth)),
-    height: Math.max(180, Math.round(canvas.clientHeight)),
+    width: Math.max(1, canvas.clientWidth),
+    height: Math.max(1, canvas.clientHeight),
     dpr: window.devicePixelRatio || 1,
     showDio: $('showDio').checked,
     showPoints: $('showPoints').checked,
     showRange: $('showRange').checked,
     showGrid: $('showGrid').checked,
     overlay: $('overlay').checked,
+    selectedUartAbs: state.selectedUart?.abs ?? null,
   };
 }
 
@@ -3801,80 +4287,119 @@ function pushView(extra = {}) {
   worker.postMessage({ type: 'viewport', view: viewState(), ...extra });
 }
 
+function setFollow(follow) {
+  state.follow = follow;
+  $('follow').checked = follow;
+}
+
 function fitView() {
-  state.follow = false;
-  $('follow').checked = false;
-  queueViewport({ fit: true, follow: false });
+  setFollow(false);
+  queueViewport({ fit: true });
+}
+
+function zoomView(factor, x, width) {
+  if (!state.stats?.pairs) return;
+  queueViewport({ zoomAt: { x, width, factor }, autoAll: false, follow: state.follow });
+}
+
+function rangeCenteredAt(abs) {
+  const s = state.stats;
+  if (!s?.pairs) return null;
+  const { absoluteStart: start, absoluteEnd: end } = s;
+  const f = state.lastFrame;
+  const oldSpan = f && !f.autoAll ? f.to - f.from : Math.round(pps() * 0.5);
+  const span = Math.min(end - start, Math.max(8, oldSpan));
+  const from = Math.max(start, Math.min(abs - span / 2, end - span));
+  return [from, from + span];
+}
+
+function requestMetrics() {
+  worker.postMessage({ type: 'metrics', withAvg: $('withAvg').checked });
 }
 
 function initChart() {
   const resize = () => {
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.max(1, Math.round(canvas.clientWidth * dpr));
-    canvas.height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    const width = Math.max(1, Math.round(canvas.clientWidth * dpr));
+    const height = Math.max(1, Math.round(canvas.clientHeight * dpr));
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
     pushView();
   };
+  new ResizeObserver(resize).observe($('chartWrap'));
   window.addEventListener('resize', resize);
   resize();
 
+  // Use the area of the frame actually displayed, including when a dock resize
+  // has scaled the last bitmap and the new worker frame is still in flight.
+  const pointAt = (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const layout = state.lastFrame?.layout;
+    const scaleX = (layout?.width ?? rect.width) / Math.max(1, rect.width);
+    const scaleY = (layout?.height ?? rect.height) / Math.max(1, rect.height);
+    const x = (e.clientX - rect.left) * scaleX - (layout?.plotLeft ?? 0);
+    const y = (e.clientY - rect.top) * scaleY;
+    const width = layout?.plotWidth ?? rect.width;
+    const inPlotX = x >= 0 && x <= width;
+    return {
+      x, y, width, scaleX,
+      signal: inPlotX && y >= 0 && y < (layout?.axisTop ?? rect.height),
+      overview: inPlotX && y >= (layout?.overviewTop ?? Infinity) && y < (layout?.height ?? rect.height),
+    };
+  };
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
-    const rect = canvas.getBoundingClientRect();
+    const { x, width } = pointAt(e);
     const factor = e.deltaY < 0 ? 1.3 : 1 / 1.3;
-    if (factor < 1 && $('follow').checked) { state.follow = false; $('follow').checked = false; }
-    queueViewport({
-      zoomAt: { x: e.clientX - rect.left, width: rect.width, factor },
-      autoAll: false,
-      follow: state.follow,
-    });
+    if (factor < 1) setFollow(false);
+    zoomView(factor, x, width);
   }, { passive: false });
 
   let drag = null;
   let lastSample = 0;
   canvas.addEventListener('pointerdown', (e) => {
-    drag = { x: e.clientX, moved: 0 };
+    if (!e.isPrimary || e.button !== 0) return;
+    drag = { x: e.clientX, y: e.clientY, pan: pointAt(e).signal, moved: false };
     canvas.setPointerCapture(e.pointerId);
   });
   canvas.addEventListener('pointermove', (e) => {
-    const rect = canvas.getBoundingClientRect();
+    if (!e.isPrimary) return;
+    const { x, width, scaleX, signal } = pointAt(e);
     if (drag) {
       const dx = e.clientX - drag.x;
-      drag.x = e.clientX;
-      drag.moved += Math.abs(dx);
-      if (drag.moved > 3 && dx) {
-        state.follow = false;
-        $('follow').checked = false;
-        queueViewport({ panByPixels: { dx, width: rect.width }, autoAll: false, follow: false });
+      drag.moved ||= Math.abs(dx) > 3 || Math.abs(e.clientY - drag.y) > 3;
+      if (drag.moved && drag.pan && dx && state.stats?.pairs) {
+        drag.x = e.clientX;
+        setFollow(false);
+        queueViewport({ panByPixels: { dx: dx * scaleX, width }, autoAll: false, follow: false });
       }
     }
     const now = performance.now();
-    if (now - lastSample > 35) {
-      lastSample = now;
-      worker.postMessage({ type: 'sample', x: e.clientX - rect.left, width: rect.width });
-    }
+    if (signal && state.stats?.pairs) {
+      state.pointerOnPlot = true;
+      if (now - lastSample > 35) {
+        lastSample = now;
+        worker.postMessage({ type: 'sample', x, width });
+      }
+    } else if (state.pointerOnPlot) clearSample();
   });
   canvas.addEventListener('pointerup', (e) => {
-    const moved = drag ? drag.moved : 0;
-    const rect = canvas.getBoundingClientRect();
+    if (!e.isPrimary || !drag) return;
+    const click = !drag.moved;
     drag = null;
-    // Нижняя полоса — обзор: клик центрирует окно в выбранной точке всей записи.
-    if (moved <= 3 && e.clientY - rect.top > rect.height * 0.89 && state.stats) {
-      const f = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      const start = state.stats.absoluteStart;
-      const end = Math.max(start + 1, state.stats.absoluteEnd);
-      const span = state.lastFrame && !state.lastFrame.autoAll
-        ? state.lastFrame.to - state.lastFrame.from : Math.round(pps() * 0.5);
-      let from = start + f * (end - start) - span / 2;
-      from = Math.max(start, Math.min(from, end - span));
-      state.follow = false;
-      $('follow').checked = false;
-      queueViewport({ autoAll: false, follow: false, setRange: [from, from + span] });
-    } else if (moved <= 3) {
-      worker.postMessage({ type: 'metrics', withAvg: $('withAvg').checked });
-    }
+    if (!click) return;
+    const { x, width, overview, signal } = pointAt(e);
+    if (overview && state.stats?.pairs) {
+      const { absoluteStart, absoluteEnd } = state.stats;
+      const setRange = rangeCenteredAt(absoluteStart + (x / width) * (absoluteEnd - absoluteStart));
+      setFollow(false);
+      queueViewport({ follow: false, setRange });
+    } else if (signal) requestMetrics();
   });
+  canvas.addEventListener('lostpointercapture', () => { drag = null; });
+  canvas.addEventListener('pointercancel', clearSample);
   canvas.addEventListener('dblclick', fitView);
-  canvas.addEventListener('pointerleave', () => { $('curInfo').textContent = 'курсор вне графика'; });
+  canvas.addEventListener('pointerleave', clearSample);
 }
 
 // ---------------------------------------------------------------- files
@@ -3894,8 +4419,10 @@ function stamp() {
 }
 
 async function openFile(file) {
-  if (state.opening) return;
+  if (state.opening || state.demoRunning || state.recording || state.starting || state.stopping) return;
   state.opening = true;
+  state.lastError = '';
+  updateCaptureControls();
   try {
     $('progress').textContent = 'чтение ' + file.name + '…';
     const buf = await file.arrayBuffer();
@@ -3903,11 +4430,25 @@ async function openFile(file) {
     worker.postMessage({ type: 'open-pprec', buffer: buf }, [buf]);
     await opened;
   } catch (e) {
-    logErr('открытие: ' + e.message);
+    if (state.lastError !== e.message) logErr('открытие: ' + e.message);
     $('progress').textContent = '';
   } finally {
     state.opening = false;
+    updateCaptureControls();
   }
+}
+
+function startDemo(seconds) {
+  if (state.recording || state.starting || state.stopping || state.demoRunning || state.opening) return;
+  state.demoRunning = true;
+  state.stats = null;
+  state.lastError = '';
+  resetUartView();
+  clearSample();
+  setFollow(false);
+  $('progress').textContent = 'Демо…';
+  updateCaptureControls();
+  worker.postMessage({ type: 'demo', seconds, rate: 10000 });
 }
 
 // ---------------------------------------------------------------- worker messages
@@ -3921,10 +4462,12 @@ worker.onmessage = (ev) => {
       state.calib = C.defaultCalibration(state.cfg.shuntOhm, state.cfg.shuntRangeMv);
       $('storageInfo').textContent = 'буфер ' + int(m.capacity) + ' пар · ' + mib(m.storage.totalBytes)
         + ' (raw ' + mib(m.storage.rawBytes) + ' + summaries ' + (m.storage.summaryBytes / 1024).toFixed(0) + ' КиБ)';
+      requestMetrics();
       break;
     }
     case 'started':
       state.recording = true;
+      updateCaptureControls();
       log('Worker начал приём');
       break;
     case 'stats':
@@ -3937,11 +4480,7 @@ worker.onmessage = (ev) => {
       renderMetrics(m);
       break;
     case 'sample':
-      if (m.sample) {
-        $('curInfo').textContent = 'пара ' + int(m.sample.pair) + ' · ' + m.sample.timeSeconds.toFixed(4)
-          + ' с · U ' + fmt(m.sample.u_mV, 2) + ' мВ · I ' + fmt(m.sample.i_mA, 4)
-          + ' мА · DIO 0x' + hex2(m.sample.dio);
-      }
+      if (state.pointerOnPlot) displaySample(m.sample);
       break;
     case 'frame-cmd':
       onDeviceFrame(m.cmd, m.payload);
@@ -3957,12 +4496,18 @@ worker.onmessage = (ev) => {
         : (m.kind === 'ppview2' ? 'ppv2' : (m.kind === 'uart-json' ? 'json' : 'csv'));
       const uartKind = m.kind === 'uart-json' || m.kind === 'uart-csv';
       downloadBlob(m.blob, 'pp-' + stamp() + (uartKind ? '-uart' : '') + '.' + ext);
-      log('сохранено: ' + (m.pairs !== undefined ? int(m.pairs) + ' пар' : '')
-        + (m.packets !== undefined ? ', ' + int(m.packets) + ' UART-пакетов' : ''));
+      const saved = [];
+      if (m.pairs !== undefined) saved.push(int(m.pairs) + ' пар');
+      if (m.packets !== undefined) saved.push(int(m.packets) + ' UART-пакетов');
+      log('сохранено: ' + saved.join(', '));
       break;
     }
     case 'opened': {
       state.source = 'file';
+      state.stats = null;
+      resetUartView();
+      clearSample();
+      setFollow(false);
       state.calib = m.header.calib || state.calib;
       if (m.header.cfg && m.header.cfg.time_us) {
         state.cfg.timeUs = m.header.cfg.time_us;
@@ -3981,8 +4526,8 @@ worker.onmessage = (ev) => {
       }
       $('stSource').textContent = 'файл';
       $('progress').textContent = '';
-      $('butSave').disabled = m.length === 0;
-      $('butSavePprec').disabled = m.length === 0;
+      requestMetrics();
+      worker.postMessage({ type: 'poll' });
       log('запись открыта: ' + int(m.length) + ' пар, ' + (m.header.cfg?.pairs_per_s || '?') + ' пар/с');
       break;
     }
@@ -3993,7 +4538,7 @@ worker.onmessage = (ev) => {
       break;
     case 'demo-ready':
       state.demoRunning = false;
-      state.source = 'file';
+      state.source = 'demo';
       state.cfg.timeUs = 50;
       state.cfg.clkKhz = 1500;
       state.cfg.pairsPerSecond = 10000;
@@ -4001,24 +4546,27 @@ worker.onmessage = (ev) => {
       $('clk').value = '1500';
       $('stSource').textContent = 'демо';
       $('progress').textContent = '';
-      $('butSave').disabled = false;
-      $('butSavePprec').disabled = false;
-      $('butDemo').disabled = false;
+      requestMetrics();
+      updateCaptureControls();
       log('демо готово: ' + int(m.length) + ' пар, UART ' + int(m.uartPackets));
       break;
     case 'finished':
       state.recording = false;
+      updateCaptureControls();
       log('запись зафиксирована: ' + int(m.stats.pairs) + ' пар');
       break;
     case 'reset-ok':
       state.stats = null;
-      $('stPairs').textContent = '0';
-      $('butSave').disabled = true;
-      $('butSavePprec').disabled = true;
+      resetUartView();
+      clearSample();
+      setFollow(false);
+      requestMetrics();
+      updateCaptureControls();
       $('storageInfo').textContent = 'буфер ' + int(m.capacity) + ' пар · ' + mib(m.storage.totalBytes);
       break;
     case 'event':
-      if (m.eventType !== 'misalign') log('событие ' + m.eventType + ': ' + JSON.stringify(m.data));
+      if (m.eventType === 'device_error') logErr('Ошибка прибора: ' + JSON.stringify(m.data));
+      else if (m.eventType !== 'misalign') log('событие ' + m.eventType + ': ' + JSON.stringify(m.data));
       break;
     case 'fatal':
     case 'error':
@@ -4026,7 +4574,8 @@ worker.onmessage = (ev) => {
       rejectWorkerWaiters(new Error(m.message || 'worker error'));
       if (state.demoRunning) {
         state.demoRunning = false;
-        $('butDemo').disabled = false;
+        $('progress').textContent = '';
+        updateCaptureControls();
       }
       break;
     default:
@@ -4048,8 +4597,49 @@ function updateStorageEstimate() {
   updateCalibrationInfo();
   const cap = capacityForConfig();
   const est = C.estimateStorage(cap);
-  $('storageEstimate').textContent = '≈ ' + int(est.capacity) + ' пар = ' + mib(est.totalBytes)
-    + ' (7 Б/пара; при 10k пар/с и 5 мин ≈ 21 МиБ)';
+  $('storageEstimate').textContent = 'Оценка памяти: ' + int(est.capacity) + ' пар, ' + mib(est.totalBytes)
+    + ' (7 Б на пару + сводные блоки).';
+}
+
+function initPanels() {
+  const menus = [$('fileMenu'), $('viewMenu')];
+  document.addEventListener('pointerdown', (e) => {
+    for (const menu of menus) if (menu.open && !menu.contains(e.target)) menu.open = false;
+  });
+  for (const menu of menus) menu.addEventListener('toggle', () => {
+    if (menu.open) for (const other of menus) if (other !== menu) other.open = false;
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
+    const menu = menus.find((item) => item.open);
+    if (menu) closeMenu(menu);
+  });
+
+  const settings = $('settingsDialog');
+  const stats = $('statsDialog');
+  $('butSettings').addEventListener('click', () => settings.showModal());
+  $('butCloseSettings').addEventListener('click', () => settings.close());
+  const showStats = () => { stats.showModal(); requestMetrics(); };
+  $('butStats').addEventListener('click', showStats);
+  $('statusAlert').addEventListener('click', showStats);
+  $('butCloseStats').addEventListener('click', () => stats.close());
+  stats.addEventListener('close', () => {
+    state.lastError = '';
+    updateWarnings();
+    if (document.activeElement === document.body) $('butStats').focus();
+  });
+
+  $('butUartToggle').addEventListener('click', () => setUartOpen($('uartPanel').hidden));
+  $('butCloseUart').addEventListener('click', () => {
+    setUartOpen(false);
+    $('butUartToggle').focus();
+  });
+  new ResizeObserver(() => renderUartList(false)).observe($('uartList'));
+}
+
+function closeMenu(menu) {
+  menu.open = false;
+  menu.querySelector('summary').focus();
 }
 
 function init() {
@@ -4070,60 +4660,55 @@ function init() {
   $('butConnect').addEventListener('click', () => (state.port ? disconnect() : connect()));
   $('butStart').addEventListener('click', startRecording);
   $('butStop').addEventListener('click', () => stopRecording(false));
+  const fileMenu = $('fileMenu');
+  const demo = (seconds) => {
+    if ((state.stats?.pairs || state.stats?.uartPackets) && !confirm('Заменить текущий буфер синтетическим демо?')) return;
+    startDemo(seconds);
+  };
+  $('butQuickDemo').addEventListener('click', () => demo(5));
   $('butDemo').addEventListener('click', () => {
-    if (state.recording || state.starting || state.stopping || state.demoRunning || state.opening) {
-      logErr('сначала остановите измерение/дождитесь демо');
-      return;
-    }
-    if (state.stats?.pairs && !confirm('Заменить текущий буфер синтетическим демо?')) return;
-    state.demoRunning = true;
-    $('butDemo').disabled = true;
-    worker.postMessage({ type: 'demo', seconds: Number($('demoSeconds').value), rate: 10000 });
+    closeMenu(fileMenu);
+    demo(Number($('demoSeconds').value));
   });
   $('butClear').addEventListener('click', () => {
-    if (state.recording || state.starting || state.stopping || state.opening) { logErr('сначала остановите измерение/дождитесь открытия'); return; }
-    if (state.stats?.pairs && !confirm('Очистить буфер?')) return;
+    closeMenu(fileMenu);
+    if (state.recording || state.starting || state.stopping || state.opening || state.demoRunning) return;
+    if ((state.stats?.pairs || state.stats?.uartPackets) && !confirm('Очистить буфер?')) return;
     readConfig();
     state.calib = C.defaultCalibration(state.cfg.shuntOhm, state.cfg.shuntRangeMv);
-    worker.postMessage({ type: 'reset', capacity: capacityForConfig(), cfg: state.cfg,
-      calib: state.calib });
     state.source = 'live';
-    state.uartRecent = [];
-    state.uartItems = [];
-    state.uartQueryActive = false;
-    renderUartList(false);
+    state.lastError = '';
     $('stSource').textContent = 'живая запись';
+    worker.postMessage({ type: 'reset', capacity: capacityForConfig(), cfg: state.cfg, calib: state.calib });
   });
-  $('butSave').addEventListener('click', () => worker.postMessage({ type: 'save-combined' }));
-  $('butSavePprec').addEventListener('click', () => worker.postMessage({ type: 'save-pprec' }));
-  $('butUartJson').addEventListener('click', () => worker.postMessage({ type: 'export-uart', kind: 'json' }));
-  $('butUartCsv').addEventListener('click', () => worker.postMessage({ type: 'export-uart', kind: 'csv' }));
+  for (const [id, message] of Object.entries({
+    butSave: { type: 'save-combined' },
+    butSavePprec: { type: 'save-pprec' },
+    butUartJson: { type: 'export-uart', kind: 'json' },
+    butUartCsv: { type: 'export-uart', kind: 'csv' },
+  })) {
+    $(id).addEventListener('click', () => {
+      closeMenu(fileMenu);
+      worker.postMessage(message);
+    });
+  }
+  $('butOpen').addEventListener('click', () => {
+    closeMenu(fileMenu);
+    $('fileOpen').click();
+  });
   $('fileOpen').addEventListener('change', (e) => {
-    const f = e.target.files && e.target.files[0];
-    if ((state.recording || state.starting || state.stopping) && f) {
-      logErr('сначала остановите измерение');
-      e.target.value = '';
-      return;
-    }
-    if (f) {
-      state.uartRecent = [];
-      state.uartItems = [];
-      state.uartQueryActive = false;
-      renderUartList(false);
-      openFile(f);
-    }
+    const file = e.target.files?.[0];
+    if (file) openFile(file);
     e.target.value = '';
   });
 
   $('butFit').addEventListener('click', fitView);
-  $('butZoomIn').addEventListener('click', () => {
-    const r = canvas.getBoundingClientRect();
-    queueViewport({ zoomAt: { x: r.width / 2, width: r.width, factor: 2 }, autoAll: false, follow: state.follow });
-  });
-  $('butZoomOut').addEventListener('click', () => {
-    const r = canvas.getBoundingClientRect();
-    queueViewport({ zoomAt: { x: r.width / 2, width: r.width, factor: 0.5 }, autoAll: false, follow: state.follow });
-  });
+  for (const [id, factor] of [['butZoomIn', 2], ['butZoomOut', 0.5]]) {
+    $(id).addEventListener('click', () => {
+      const width = state.lastFrame?.layout?.plotWidth ?? canvas.clientWidth;
+      zoomView(factor, width / 2, width);
+    });
+  }
   $('follow').addEventListener('change', () => {
     state.follow = $('follow').checked;
     if (state.follow && state.lastFrame) {
@@ -4137,9 +4722,7 @@ function init() {
   for (const id of ['showDio', 'showPoints', 'showRange', 'showGrid', 'overlay']) {
     $(id).addEventListener('change', () => pushView());
   }
-  $('withAvg').addEventListener('change', () => {
-    worker.postMessage({ type: 'metrics', withAvg: $('withAvg').checked });
-  });
+  $('withAvg').addEventListener('change', requestMetrics);
   for (const id of ['speed', 'retention', 'clk', 'pktcnt', 'shunt', 'adcRange']) {
     $(id).addEventListener('change', updateStorageEstimate);
   }
@@ -4157,7 +4740,7 @@ function init() {
     const row = e.target.closest('.uart-row');
     if (row) selectUart(Number(row.dataset.index));
   });
-  $('uartAuto').addEventListener('change', () => renderUartList(true));
+  $('uartAuto').addEventListener('change', () => renderUartList($('uartAuto').checked && !state.uartQueryActive));
   $('uartMode').addEventListener('change', () => renderUartList(false));
   $('butUartSearch').addEventListener('click', () => runUartQuery(0));
   $('butUartMore').addEventListener('click', () => runUartQuery(state.uartNext));
@@ -4167,8 +4750,11 @@ function init() {
     runUartQuery(0);
   });
 
+  initPanels();
   initChart();
+  resetUartView();
   updateStorageEstimate();
+  updateCaptureControls();
   setInterval(() => worker.postMessage({ type: 'poll' }), 500);
   window.addEventListener('beforeunload', (e) => {
     if (state.recording || (state.stats && state.stats.pairs)) {
@@ -4186,14 +4772,8 @@ function init() {
     calib: C.defaultCalibration(),
     capacity: Math.ceil(1e6 / (2 * 84) * 300),
   });
-  if (autoDemo) {
-    initialReady.then(() => {
-      state.demoRunning = true;
-      $('butDemo').disabled = true;
-      worker.postMessage({ type: 'demo', seconds: autoDemo, rate: 10000 });
-    }).catch((e) => logErr(e.message));
-  }
-  log('готово. Откройте демо без прибора или подключите порт. Страница ничего не отправляет в сеть.');
+  if (initialReady) initialReady.then(() => startDemo(autoDemo)).catch((e) => logErr(e.message));
+  log('Готово. «Файл → Демо» работает без прибора. Страница не использует сеть.');
 }
 
 init();

@@ -32,7 +32,7 @@ let statusSnapshots = [];
 let device = {};
 
 let vp = { from: 0, to: 64, autoAll: true, follow: false };
-let view = { width: 1000, height: 520, dpr: 1, showDio: true, showPoints: true, showRange: true, showGrid: true, overlay: false };
+let view = { width: 1000, height: 520, dpr: 1, showDio: true, showPoints: true, showRange: true, showGrid: true, overlay: false, selectedUartAbs: null };
 let canvas = null;
 let ctx = null;
 let canvasW = 0;
@@ -157,6 +157,7 @@ function resetStore(capacity) {
   statusSnapshots = [];
   avgRequested = false;
   device = {};
+  view.selectedUartAbs = null;
   vp = { from: 0, to: Math.max(1, store.endAbs), autoAll: true, follow: false };
   configureParser();
 }
@@ -301,37 +302,78 @@ function computeScales(cols) {
   return { u: make(uLo, uHi, ku), i: make(iLo, iHi, ki) };
 }
 
+function chartLayout() {
+  const width = Math.max(1, Number(view.width) || 1);
+  const height = Math.max(1, Number(view.height) || 1);
+  const plotLeft = Math.min(view.overlay ? 66 : 46, width * 0.18);
+  const rightMargin = Math.min(70, width * 0.22);
+  const plotWidth = Math.max(1, width - plotLeft - rightMargin);
+  const plotTop = Math.min(21, Math.floor(height * 0.12));
+  const overviewTop = height - Math.min(32, Math.floor(height * 0.18));
+  const axisTop = overviewTop - Math.min(27, Math.floor(height * 0.17));
+  const signalHeight = axisTop - plotTop;
+  const dioHeight = view.showDio ? Math.min(96, Math.floor(signalHeight * 0.4)) : 0;
+  const dioTop = axisTop - dioHeight;
+  const analogBottom = dioTop - (dioHeight ? Math.min(5, signalHeight * 0.03) : 0);
+  const analogHeight = analogBottom - plotTop;
+  const gap = Math.min(9, analogHeight * 0.08);
+  const iBottom = plotTop + (analogHeight - gap) * 0.53;
+  return {
+    width, height, plotLeft, plotWidth, plotRight: plotLeft + plotWidth,
+    plotTop, axisTop, overviewTop,
+    iArea: { top: plotTop, bottom: iBottom },
+    uArea: { top: iBottom + gap, bottom: analogBottom },
+    overlayArea: { top: plotTop, bottom: analogBottom },
+    dioArea: dioHeight ? { top: dioTop, bottom: axisTop } : null,
+    overviewArea: { top: overviewTop, bottom: height },
+  };
+}
+
 function ymap(v, area, scale) {
   const y = area.bottom - ((v - scale.a) / Math.max(1e-12, scale.b - scale.a)) * (area.bottom - area.top);
   return Math.max(area.top, Math.min(area.bottom, y));
 }
 
-function drawGrid(area, scale, unit, digits) {
-  ctx.font = '10px Consolas, monospace';
-  ctx.textAlign = 'right';
-  for (let k = 0; k <= 4; k++) {
-    const v = scale.a + (scale.b - scale.a) * k / 4;
+function drawScaleGuides(area, scale, layout, { left = false, grid = true, color }) {
+  const h = area.bottom - area.top;
+  const count = Math.min(6, Math.max(2, Math.floor(h / 34) + 1));
+  const step = (scale.b - scale.a) / (count - 1);
+  const digits = Math.max(0, Math.min(9, 1 - Math.floor(Math.log10(Math.max(1e-12, step)))));
+  const x = left ? layout.plotLeft - 5 : layout.plotRight + 5;
+  const maxWidth = left ? x - 3 : layout.width - x - 3;
+  ctx.font = '11px Consolas, monospace';
+  ctx.textAlign = left ? 'right' : 'left';
+  for (let k = 0; k < count; k++) {
+    const v = scale.a + step * k;
     const y = Math.round(ymap(v, area, scale)) + 0.5;
-    if (view.showGrid) {
-      ctx.fillStyle = 'rgba(255,255,255,.08)';
-      for (let x = 2; x < view.width; x += 6) ctx.fillRect(x, y, 2, 1);
+    if (grid && view.showGrid) {
+      ctx.strokeStyle = 'rgba(190,210,230,.10)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(layout.plotLeft, y);
+      ctx.lineTo(layout.plotRight, y);
+      ctx.stroke();
     }
-    const label = v.toFixed(digits) + ' ' + unit;
-    const tw = ctx.measureText(label).width;
-    ctx.fillStyle = 'rgba(16,18,21,.8)';
-    ctx.fillRect(view.width - tw - 8, y - 11, tw + 6, 12);
-    ctx.fillStyle = '#9aa7b3';
-    ctx.fillText(label, view.width - 4, y - 2);
+    if (maxWidth > 0 && h >= 22) {
+      // Keep baselines inside their own track even for the outermost ticks.
+      const labelY = Math.max(area.top + 10, Math.min(area.bottom - 2, y + 3));
+      const exact = v.toFixed(digits);
+      const label = ctx.measureText(exact).width <= maxWidth ? exact : v.toPrecision(4);
+      ctx.fillStyle = color;
+      ctx.fillText(label, x, labelY, maxWidth);
+    }
   }
   ctx.textAlign = 'left';
 }
 
-function drawSeries(cols, area, scale, which, color) {
+function drawSeries(cols, area, scale, which, color, layout) {
   const minA = which === 'u' ? cols.minU : cols.minI;
   const maxA = which === 'u' ? cols.maxU : cols.maxI;
   const meanA = which === 'u' ? cols.meanU : cols.meanI;
   const k = which === 'u' ? calib.k_bus_mv_per_code : calib.k_shunt_ma_per_code;
   const n = cols.columns;
+  const colWidth = layout.plotWidth / Math.max(1, n);
+  const xAt = (c) => layout.plotLeft + (c + 0.5) * colWidth;
 
   if (view.showRange && cols.step > 1) {
     ctx.beginPath();
@@ -339,12 +381,12 @@ function drawSeries(cols, area, scale, which, color) {
     for (let c = 0; c < n; c++) {
       if (!cols.count[c]) continue;
       const y = ymap(minA[c] * k, area, scale);
-      if (!started) { ctx.moveTo(c + 0.5, y); started = true; }
-      else ctx.lineTo(c + 0.5, y);
+      if (!started) { ctx.moveTo(xAt(c), y); started = true; }
+      else ctx.lineTo(xAt(c), y);
     }
     for (let c = n - 1; c >= 0; c--) {
       if (!cols.count[c]) continue;
-      ctx.lineTo(c + 0.5, ymap(maxA[c] * k, area, scale));
+      ctx.lineTo(xAt(c), ymap(maxA[c] * k, area, scale));
     }
     if (started) {
       ctx.closePath();
@@ -362,8 +404,8 @@ function drawSeries(cols, area, scale, which, color) {
   for (let c = 0; c < n; c++) {
     if (!cols.count[c]) continue;
     const y = ymap(meanA[c] * k, area, scale);
-    if (!started) { ctx.moveTo(c + 0.5, y); started = true; }
-    else ctx.lineTo(c + 0.5, y);
+    if (!started) { ctx.moveTo(xAt(c), y); started = true; }
+    else ctx.lineTo(xAt(c), y);
   }
   ctx.stroke();
 
@@ -372,149 +414,233 @@ function drawSeries(cols, area, scale, which, color) {
     ctx.fillStyle = color;
     for (let c = 0; c < n; c++) {
       if (!cols.count[c]) continue;
-      const x = Math.round(c + 0.5);
+      const x = Math.round(xAt(c));
       const y = Math.round(ymap(meanA[c] * k, area, scale));
       ctx.fillRect(x - radius, y - radius, radius * 2 + 1, radius * 2 + 1);
     }
   }
 }
 
-function drawDio(cols, area) {
+function drawDio(cols, area, layout) {
+  if (!area) return;
   const laneH = (area.bottom - area.top) / 8;
-  ctx.font = '9px Consolas, monospace';
+  const colWidth = layout.plotWidth / Math.max(1, cols.columns);
+  ctx.font = Math.min(10, Math.max(6, Math.floor(laneH))) + 'px Consolas, monospace';
   for (let bit = 0; bit < 8; bit++) {
     const mask = 1 << bit;
     const top = area.top + bit * laneH;
-    const yHigh = top + laneH * 0.18;
-    const yLow = top + laneH * 0.82;
-    ctx.strokeStyle = '#252b33';
+    const yHigh = top + laneH * 0.23;
+    const yLow = top + laneH * 0.77;
+    if (bit % 2 === 0) {
+      ctx.fillStyle = 'rgba(190,210,230,.035)';
+      ctx.fillRect(layout.plotLeft, top, layout.plotWidth, laneH);
+    }
+    ctx.strokeStyle = 'rgba(190,210,230,.12)';
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(0, Math.round(top) + 0.5);
-    ctx.lineTo(view.width, Math.round(top) + 0.5);
+    ctx.moveTo(layout.plotLeft, Math.round(top) + 0.5);
+    ctx.lineTo(layout.plotRight, Math.round(top) + 0.5);
     ctx.stroke();
-    ctx.fillStyle = '#81909e';
-    ctx.fillText('D' + bit, 3, top + laneH - 2);
+    ctx.fillStyle = '#94a4b2';
+    if (laneH >= 5) ctx.fillText('D' + bit, 5, top + laneH * 0.78);
 
-    ctx.strokeStyle = '#62d896';
+    ctx.strokeStyle = '#64d8ff';
+    ctx.lineWidth = 1;
     ctx.beginPath();
     let haveRun = false;
     let lastOn = false;
-    let lastX = 0;
     for (let c = 0; c < cols.columns; c++) {
       if (!cols.count[c]) { haveRun = false; continue; }
+      const x = layout.plotLeft + c * colWidth;
       const exact = cols.step <= 1 && cols.dioExact && cols.dioExactValid[c];
       const changed = !exact && (cols.dioChangedMask[c] & mask);
       if (changed) {
         haveRun = false;
-        ctx.fillStyle = (cols.dioAnd[c] & mask) ? '#62d896'
-          : ((cols.dioOr[c] & mask) ? '#79dfff' : '#336348');
-        ctx.fillRect(c, top + laneH * 0.35, 1, Math.max(2, laneH * 0.3));
+        ctx.fillStyle = '#64d8ff';
+        ctx.fillRect(x, yHigh, Math.max(1, colWidth), Math.max(1, yLow - yHigh));
         continue;
       }
       const on = exact ? ((cols.dioExact[c] & mask) !== 0) : ((cols.dioOr[c] & mask) !== 0);
       const y = on ? yHigh : yLow;
-      if (!haveRun) {
-        ctx.moveTo(c + 0.5, y);
-        haveRun = true;
-      } else {
-        if (lastOn !== on) ctx.lineTo(c + 0.5, lastOn ? yHigh : yLow);
-        ctx.lineTo(c + 1.5, y);
-      }
+      if (!haveRun) ctx.moveTo(x, y);
+      else if (lastOn !== on) ctx.lineTo(x, y);
+      ctx.lineTo(x + colWidth, y);
+      haveRun = true;
       lastOn = on;
-      lastX = c;
     }
-    if (haveRun) ctx.lineTo(lastX + 1.5, lastOn ? yHigh : yLow);
     ctx.stroke();
   }
+  ctx.strokeStyle = 'rgba(190,210,230,.12)';
+  ctx.beginPath();
+  ctx.moveTo(layout.plotLeft, area.bottom - 0.5);
+  ctx.lineTo(layout.plotRight, area.bottom - 0.5);
+  ctx.stroke();
 }
 
-function drawTimeAxis(range, y) {
+function timeStep(range, layout) {
+  const span = Math.max(1e-9, (range.to - range.from) / pps());
+  const targets = [0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05,
+    0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800];
+  const maxTicks = Math.max(2, Math.min(10, Math.floor(layout.plotWidth / 70)));
+  for (const step of targets) if (span / step <= maxTicks) return step;
+  return targets[targets.length - 1];
+}
+
+function forEachTimeTick(range, layout, fn) {
   const p = pps();
   const start = range.from / p;
   const end = range.to / p;
-  const span = Math.max(1e-9, end - start);
-  const targets = [0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05,
-    0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800];
-  let step = targets[targets.length - 1];
-  for (const t of targets) if (span / t <= 9) { step = t; break; }
-  ctx.font = '10px Consolas, monospace';
-  ctx.textAlign = 'center';
-  for (let t = Math.ceil(start / step) * step; t <= end + 1e-12; t += step) {
-    const x = Math.round((t * p - range.from) / (range.to - range.from) * view.width) + 0.5;
-    ctx.strokeStyle = 'rgba(255,255,255,.045)';
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, view.height * 0.68);
-    ctx.stroke();
-    const label = step < 1 ? t.toFixed(step < 0.01 ? 4 : 3) + ' с' : t.toFixed(step < 10 ? 1 : 0) + ' с';
-    const tw = ctx.measureText(label).width;
-    ctx.fillStyle = 'rgba(16,18,21,.85)';
-    ctx.fillRect(x - tw / 2 - 3, y - 9, tw + 6, 12);
-    ctx.fillStyle = '#9aa7b3';
-    ctx.fillText(label, x, y + 1);
+  const step = timeStep(range, layout);
+  for (let t = Math.ceil(start / step) * step; t <= end + step * 1e-9; t += step) {
+    const x = layout.plotLeft + (t * p - range.from) / Math.max(1, range.to - range.from) * layout.plotWidth;
+    fn(t, x, step);
   }
+}
+
+function drawTimeGrid(range, layout) {
+  if (!view.showGrid) return;
+  ctx.strokeStyle = 'rgba(190,210,230,.07)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  forEachTimeTick(range, layout, (t, x) => {
+    ctx.moveTo(Math.round(x) + 0.5, layout.plotTop);
+    ctx.lineTo(Math.round(x) + 0.5, layout.axisTop);
+  });
+  ctx.stroke();
+}
+
+function drawTimeAxis(range, layout) {
+  const y = layout.axisTop;
+  ctx.fillStyle = '#0c1219';
+  ctx.fillRect(0, y, layout.width, Math.max(0, layout.overviewTop - y));
+  ctx.strokeStyle = '#35414d';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(layout.plotLeft, y + 8.5);
+  ctx.lineTo(layout.plotRight, y + 8.5);
+  ctx.stroke();
+  if (layout.overviewTop - y < 24) return;
+  ctx.font = '11px Consolas, monospace';
+  ctx.textAlign = 'center';
+  forEachTimeTick(range, layout, (t, x, step) => {
+    ctx.strokeStyle = '#72808d';
+    ctx.beginPath();
+    ctx.moveTo(Math.round(x) + 0.5, y + 7);
+    ctx.lineTo(Math.round(x) + 0.5, y + 11);
+    ctx.stroke();
+    const digits = Math.max(0, -Math.floor(Math.log10(step)));
+    const label = t.toFixed(digits) + ' с';
+    const tw = ctx.measureText(label).width;
+    ctx.fillStyle = '#0c1219';
+    ctx.fillRect(x - tw / 2 - 3, y + 12, tw + 6, 12);
+    ctx.fillStyle = '#bdc8d2';
+    ctx.fillText(label, x, y + 22);
+  });
   ctx.textAlign = 'left';
 }
 
-function drawOverview(range, area) {
-  ctx.fillStyle = '#0b0d10';
-  ctx.fillRect(0, area.top, view.width, area.bottom - area.top);
-  if (!store || !store.length) return;
-  const cols = store.buildColumns(store.startAbs, store.endAbs, Math.max(2, Math.floor(view.width / 2)));
-  let lo = Infinity, hi = -Infinity;
-  const k = calib.k_bus_mv_per_code;
-  for (let c = 0; c < cols.columns; c++) {
-    if (!cols.count[c]) continue;
-    lo = Math.min(lo, cols.minU[c] * k);
-    hi = Math.max(hi, cols.maxU[c] * k);
-  }
-  if (Number.isFinite(lo)) {
-    const span = Math.max(1e-9, hi - lo);
-    ctx.strokeStyle = '#4fa3ff';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    const pw = view.width / cols.columns;
+function drawOverview(range, layout) {
+  const area = layout.overviewArea;
+  ctx.fillStyle = '#101923';
+  ctx.fillRect(0, area.top, layout.width, area.bottom - area.top);
+  ctx.strokeStyle = '#26333f';
+  ctx.beginPath();
+  ctx.moveTo(0, area.top + 0.5);
+  ctx.lineTo(layout.width, area.top + 0.5);
+  ctx.stroke();
+  if (store && store.length) {
+    const cols = store.buildColumns(store.startAbs, store.endAbs, Math.max(2, Math.floor(layout.plotWidth / 2)));
+    let lo = Infinity, hi = -Infinity;
+    const k = calib.k_bus_mv_per_code;
     for (let c = 0; c < cols.columns; c++) {
       if (!cols.count[c]) continue;
-      const y0 = area.bottom - (cols.minU[c] * k - lo) / span * (area.bottom - area.top);
-      const y1 = area.bottom - (cols.maxU[c] * k - lo) / span * (area.bottom - area.top);
-      ctx.moveTo(c * pw + 0.5, y0);
-      ctx.lineTo(c * pw + 0.5, y1);
+      lo = Math.min(lo, cols.minU[c] * k);
+      hi = Math.max(hi, cols.maxU[c] * k);
     }
-    ctx.stroke();
+    if (Number.isFinite(lo)) {
+      const span = Math.max(1e-9, hi - lo);
+      const pw = layout.plotWidth / cols.columns;
+      const top = area.top + 4;
+      const bottom = area.bottom - 3;
+      ctx.strokeStyle = 'rgba(246,211,101,.72)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let c = 0; c < cols.columns; c++) {
+        if (!cols.count[c]) continue;
+        const y0 = bottom - (cols.minU[c] * k - lo) / span * (bottom - top);
+        const y1 = bottom - (cols.maxU[c] * k - lo) / span * (bottom - top);
+        const x = layout.plotLeft + c * pw + pw * 0.5;
+        ctx.moveTo(x, y0);
+        ctx.lineTo(x, y1);
+      }
+      ctx.stroke();
+    }
   }
-  const total = Math.max(1, store.endAbs - store.startAbs);
-  const x0 = (range.from - store.startAbs) / total * view.width;
-  const x1 = (range.to - store.startAbs) / total * view.width;
-  ctx.strokeStyle = '#4fa3ff';
-  ctx.strokeRect(Math.max(0, x0) + 0.5, area.top + 0.5, Math.max(2, x1 - Math.max(0, x0) - 1), area.bottom - area.top - 1);
-  ctx.fillStyle = '#778592';
+  const total = Math.max(1, store ? store.endAbs - store.startAbs : 1);
+  const start = store ? store.startAbs : 0;
+  const x0 = layout.plotLeft + (range.from - start) / total * layout.plotWidth;
+  const x1 = layout.plotLeft + (range.to - start) / total * layout.plotWidth;
+  const left = Math.max(layout.plotLeft, Math.min(layout.plotRight, x0));
+  const right = Math.max(left, Math.min(layout.plotRight, x1));
+  ctx.fillStyle = 'rgba(246,211,101,.08)';
+  ctx.fillRect(left, area.top + 2, Math.max(0, right - left), Math.max(1, area.bottom - area.top - 4));
+  ctx.strokeStyle = '#f6d365';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(left + 0.5, area.top + 2.5, Math.max(1, right - left - 1), Math.max(1, area.bottom - area.top - 5));
+  ctx.fillStyle = '#9aaab8';
   ctx.font = '10px Consolas, monospace';
-  ctx.fillText('обзор', 4, area.bottom - 3);
+  ctx.fillText('обзор', 4, area.top + (area.bottom - area.top) / 2 + 3);
 }
 
-function drawUartMarkers(range, area) {
+function drawUartMarkers(range, layout) {
   if (!uart.count || !store) return;
-  const draw = [];
-  const result = uart.forEachInRange(range.from, range.to, (abs, t, logical, idx, total) => {
-    draw.push({ abs, t, logical });
-  }, 250);
-  if (!draw.length) return;
-  ctx.strokeStyle = 'rgba(197,133,255,.55)';
+  const y0 = layout.axisTop + 1;
+  const y1 = layout.axisTop + 7;
+  ctx.font = '10px Consolas, monospace';
+  ctx.fillStyle = '#b894ff';
+  ctx.fillText('UART', 5, y1 + 6);
+  ctx.strokeStyle = '#b894ff';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  for (const m of draw) {
-    const x = Math.round((m.abs - range.from) / Math.max(1, range.to - range.from) * view.width) + 0.5;
-    ctx.moveTo(x, area.top);
-    ctx.lineTo(x, area.bottom);
-  }
+  uart.forEachInRange(range.from, Math.ceil(range.to) - 1, (abs) => {
+    const x = layout.plotLeft + (abs - range.from) / Math.max(1, range.to - range.from) * layout.plotWidth;
+    ctx.moveTo(Math.round(x) + 0.5, y0);
+    ctx.lineTo(Math.round(x) + 0.5, y1);
+  }, Math.max(1, Math.min(800, Math.floor(layout.plotWidth))));
   ctx.stroke();
-  if (result.total > result.visited) {
-    ctx.fillStyle = '#c585ff';
-    ctx.font = '10px Consolas, monospace';
-    ctx.fillText('UART: ' + result.total + ' пакетов (показаны не все)', 6, area.top + 11);
-  }
+}
+
+function drawSelectedUart(range, layout) {
+  if (view.selectedUartAbs === null || view.selectedUartAbs === undefined) return;
+  const abs = Number(view.selectedUartAbs);
+  if (!Number.isFinite(abs) || abs < range.from || abs >= range.to || abs < store.startAbs || abs >= store.endAbs) return;
+  const x = layout.plotLeft + (abs - range.from) / Math.max(1, range.to - range.from) * layout.plotWidth;
+  ctx.strokeStyle = 'rgba(7,12,18,.9)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x, layout.plotTop);
+  ctx.lineTo(x, layout.axisTop);
+  ctx.stroke();
+  ctx.strokeStyle = '#f2eaff';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(Math.round(x) + 0.5, layout.plotTop);
+  ctx.lineTo(Math.round(x) + 0.5, layout.axisTop);
+  ctx.stroke();
+
+  if (layout.plotTop < 17) return;
+  const label = 'UART · ' + (abs / pps()).toFixed(4) + ' с';
+  ctx.font = '10px Consolas, monospace';
+  const w = ctx.measureText(label).width + 10;
+  const left = Math.max(layout.plotLeft, Math.min(layout.plotRight - w, x - w / 2));
+  ctx.fillStyle = '#201a2c';
+  ctx.fillRect(left, 2, w, 15);
+  ctx.strokeStyle = '#b894ff';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(left + 0.5, 2.5, Math.max(1, w - 1), 14);
+  ctx.fillStyle = '#f2eaff';
+  ctx.textAlign = 'left';
+  ctx.fillText(label, left + 5, 13);
 }
 
 function ensureCanvas() {
@@ -541,64 +667,56 @@ function renderFrame(extra = {}) {
   }
   clampViewport();
   const range = currentRange();
+  const layout = chartLayout();
   const t0 = C.now();
   const cols = range.to > range.from
-    ? store.buildColumns(range.from, range.to, Math.max(2, Math.floor(view.width)))
+    ? store.buildColumns(range.from, range.to, Math.max(2, Math.floor(layout.plotWidth)))
     : null;
   const t1 = C.now();
 
-  ctx.fillStyle = '#101215';
-  ctx.fillRect(0, 0, view.width, view.height);
-  const h = view.height;
-  const panel = { top: 0, bottom: h * 0.66 };
-  const uArea = view.overlay ? panel : { top: 0, bottom: h * 0.305 };
-  const iArea = view.overlay ? null : { top: h * 0.345, bottom: h * 0.66 };
-  const dioArea = { top: h * 0.68, bottom: h * 0.875 };
-  const overviewArea = { top: h * 0.905, bottom: h };
-  const divider = h * 0.325;
-
-  ctx.strokeStyle = '#262c34';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(0.5, panel.bottom - 0.5);
-  ctx.lineTo(view.width - 0.5, panel.bottom - 0.5);
-  if (iArea) {
-    ctx.moveTo(0.5, Math.round(divider) + 0.5);
-    ctx.lineTo(view.width - 0.5, Math.round(divider) + 0.5);
-  }
-  ctx.stroke();
-
-  if (!cols || !cols.count.some((v) => v > 0)) {
-    ctx.fillStyle = '#93a0ac';
-    ctx.font = '13px "Segoe UI", sans-serif';
-    ctx.fillText(store.length ? 'в окне нет данных' : 'нет данных — подключите прибор или откройте .ppv2/.pprec',
-      12, 24);
-  } else {
+  ctx.fillStyle = '#0c1219';
+  ctx.fillRect(0, 0, layout.width, layout.height);
+  ctx.fillStyle = '#0e1620';
+  ctx.fillRect(layout.plotLeft, layout.plotTop, layout.plotWidth, Math.max(0, layout.axisTop - layout.plotTop));
+  const hasData = !!cols && cols.count.some((v) => v > 0);
+  if (hasData) {
     const scales = computeScales(cols);
+    drawTimeGrid(range, layout);
     if (view.overlay) {
-      const scale = { a: Math.min(scales.u.a, scales.i.a), b: Math.max(scales.u.b, scales.i.b) };
-      drawGrid(uArea, scale, '', 2);
-      drawSeries(cols, uArea, scale, 'u', '#4fa3ff');
-      drawSeries(cols, uArea, scale, 'i', '#ffb04f');
-      ctx.fillStyle = '#9aa7b3';
+      const area = layout.overlayArea;
+      drawScaleGuides(area, scales.i, layout, { left: true, color: '#a2ddb6' });
+      drawScaleGuides(area, scales.u, layout, { grid: false, color: '#dfcc95' });
+      drawSeries(cols, area, scales.i, 'i', '#76e39c', layout);
+      drawSeries(cols, area, scales.u, 'u', '#f6d365', layout);
       ctx.font = '11px Consolas, monospace';
-      ctx.fillText('U (мВ) + I (мА), общая шкала', 8, 13);
+      ctx.fillStyle = '#76e39c';
+      ctx.fillText('I · мА', 4, 13);
+      ctx.fillStyle = '#f6d365';
+      ctx.textAlign = 'right';
+      ctx.fillText('U · мВ', layout.width - 4, 13);
+      ctx.textAlign = 'left';
     } else {
-      drawGrid(uArea, scales.u, 'мВ', 1);
-      drawGrid(iArea, scales.i, 'мА', 4);
-      drawSeries(cols, uArea, scales.u, 'u', '#4fa3ff');
-      drawSeries(cols, iArea, scales.i, 'i', '#ffb04f');
+      drawScaleGuides(layout.iArea, scales.i, layout, { color: '#a2ddb6' });
+      drawScaleGuides(layout.uArea, scales.u, layout, { color: '#dfcc95' });
+      drawSeries(cols, layout.iArea, scales.i, 'i', '#76e39c', layout);
+      drawSeries(cols, layout.uArea, scales.u, 'u', '#f6d365', layout);
       ctx.font = '11px Consolas, monospace';
-      ctx.fillStyle = '#4fa3ff';
-      ctx.fillText('U ' + scales.u.a.toFixed(1) + '…' + scales.u.b.toFixed(1) + ' мВ', 8, 13);
-      ctx.fillStyle = '#ffb04f';
-      ctx.fillText('I ' + scales.i.a.toFixed(4) + '…' + scales.i.b.toFixed(4) + ' мА', 8, iArea.top + 13);
+      ctx.fillStyle = '#76e39c';
+      ctx.fillText('I · мА', 4, layout.iArea.top + 12, Math.max(1, layout.plotLeft - 7));
+      ctx.fillStyle = '#f6d365';
+      ctx.fillText('U · мВ', 4, layout.uArea.top + 12, Math.max(1, layout.plotLeft - 7));
     }
-    drawTimeAxis(range, divider);
-    if (view.showDio) drawDio(cols, dioArea);
-    drawUartMarkers(range, panel);
+  } else if (store.length) {
+    ctx.fillStyle = '#aab8c5';
+    ctx.font = '13px "Segoe UI", sans-serif';
+    ctx.fillText('В окне нет данных', layout.plotLeft + 8, layout.plotTop + 20);
   }
-  drawOverview(range, overviewArea);
+
+  if (layout.dioArea && cols) drawDio(cols, layout.dioArea, layout);
+  drawSelectedUart(range, layout);
+  drawTimeAxis(range, layout);
+  drawUartMarkers(range, layout);
+  drawOverview(range, layout);
 
   const t2 = C.now();
   const bitmap = canvas.transferToImageBitmap();
@@ -621,6 +739,14 @@ function renderFrame(extra = {}) {
       follow: vp.follow,
       exact: !!cols && cols.step <= 1,
       dots: !!cols && view.showPoints && cols.step <= 0.5,
+      layout: {
+        width: layout.width,
+        height: layout.height,
+        plotLeft: layout.plotLeft,
+        plotWidth: layout.plotWidth,
+        axisTop: layout.axisTop,
+        overviewTop: layout.overviewTop,
+      },
     },
   }, [bitmap]);
 }
@@ -694,20 +820,25 @@ function uartQuery(m) {
     for (let logical = start; logical < end && scanned < cap; logical++, scanned++) {
       const idx = uart.metaIndex(logical);
       const bytes = uart.read(logical, true);
-      let text = '';
-      if (mode === 'hex') text = C.bytesToHex(bytes);
-      else {
-        text = decoder.decode(bytes).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '.');
-      }
-      if (text.toLowerCase().includes(lower)) {
+      const searchable = mode === 'hex'
+        ? C.bytesToHex(bytes)
+        : decoder.decode(bytes).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '.');
+      if (searchable.toLowerCase().includes(lower)) {
+        // Bound each search result sent to the UI, including imported files with large packets.
+        const detailLimit = 1024;
+        const snippet = bytes.subarray(0, detailLimit);
+        const detail = decoder.decode(snippet);
+        const suffix = bytes.length > detailLimit ? '…' : '';
         items.push({
           logical,
           abs: uart.abs[idx],
           t: uart.time[idx],
           len: bytes.length,
           flags: uart.flags[idx],
-          text: text.slice(0, 500),
-          hex: C.bytesToHex(bytes, 80),
+          text: detail.slice(0, 240).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '.'),
+          hex: C.bytesToHex(snippet, 80),
+          fullText: detail + suffix,
+          fullHex: C.bytesToHex(snippet) + suffix,
         });
         matched++;
         if (items.length >= limit) break;
