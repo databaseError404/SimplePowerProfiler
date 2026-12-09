@@ -34,6 +34,7 @@ const state = {
   uartQueryText: '',
   uartQueryMode: 'text',
   selectedUart: null,
+  chartUartOpen: false,
   frameTimes: [],
   statusTimer: null,
   statusRequest: null,
@@ -563,6 +564,7 @@ function drawFrame(m) {
   ctx2d.drawImage(m.bitmap, 0, 0, canvas.width, canvas.height);
   m.bitmap.close?.();
   state.lastFrame = m.stats;
+  updateChartUartDetail();
   const s = m.stats;
   const now = performance.now();
   state.frameTimes.push(now);
@@ -632,6 +634,9 @@ function resetUartView() {
   state.uartQueryText = '';
   state.uartNext = 0;
   state.selectedUart = null;
+  state.chartUartOpen = false;
+  $('chartUartDetail').hidden = true;
+  $('chartUartText').textContent = '';
   $('uartSearch').value = '';
   $('uartSelected').hidden = true;
   $('uartSelected').textContent = $('uartQueryStatus').textContent = '';
@@ -711,6 +716,34 @@ function renderUartList(stickBottom = false) {
   }
 }
 
+function updateChartUartDetail() {
+  const detail = $('chartUartDetail');
+  const frame = state.lastFrame;
+  const stats = state.stats;
+  const abs = state.selectedUart?.abs;
+  if (!state.chartUartOpen || !$('showUartLabels').checked || !frame?.layout || !stats?.pairs
+    || !Number.isFinite(abs) || abs < Math.max(frame.from, stats.absoluteStart)
+    || abs >= Math.min(frame.to, stats.absoluteEnd)) {
+    detail.hidden = true;
+    return;
+  }
+  const { width, plotLeft, plotWidth, plotTop, axisTop } = frame.layout;
+  const top = plotTop + 6;
+  const maxHeight = Math.min(190, axisTop - top - 8);
+  if (width < 150 || maxHeight < 48) {
+    detail.hidden = true;
+    return;
+  }
+  const x = plotLeft + (abs - frame.from) / Math.max(1, frame.to - frame.from) * plotWidth;
+  const maxWidth = Math.min(390, width - 16);
+  const placeLeft = x + 8 + maxWidth > width - 8 && x - 8 - maxWidth >= 8;
+  detail.dataset.side = placeLeft ? 'left' : 'right';
+  detail.style.left = (placeLeft ? x - 8 : Math.min(x + 8, width - 8 - maxWidth)) + 'px';
+  detail.style.top = top + 'px';
+  detail.style.maxHeight = maxHeight + 'px';
+  detail.hidden = false;
+}
+
 function selectUart(index) {
   const it = state.uartItems[index];
   if (!it) return;
@@ -724,6 +757,12 @@ function selectUart(index) {
     + '\n' + it.fullText.trimEnd() + '\nHEX: ' + it.fullHex.replace(/([0-9a-f]{2})(?=[0-9a-f])/gi, '$1 ');
   detail.hidden = false;
   detail.scrollTop = 0;
+  $('chartUartTitle').textContent = 'UART · ' + it.t.toFixed(6) + ' с';
+  const chartText = $('chartUartText');
+  chartText.textContent = it.fullText.replace(/\r\n?/g, '\n') || 'Нет текста';
+  state.chartUartOpen = true;
+  updateChartUartDetail();
+  chartText.scrollTop = 0;
   renderUartList(false);
   if (range) setFollow(false);
   queueViewport({ view: { selectedUartAbs: it.abs }, ...(range ? { follow: false, setRange: range } : {}) });
@@ -806,6 +845,7 @@ function viewState() {
     showPoints: $('showPoints').checked,
     showRange: $('showRange').checked,
     showGrid: $('showGrid').checked,
+    showUartLabels: $('showUartLabels').checked,
     overlay: $('overlay').checked,
     selectedUartAbs: state.selectedUart?.abs ?? null,
   };
@@ -1247,7 +1287,7 @@ function init() {
       });
     } else queueViewport({ follow: false });
   });
-  for (const id of ['showDio', 'showPoints', 'showRange', 'showGrid', 'overlay']) {
+  for (const id of ['showDio', 'showPoints', 'showRange', 'showGrid', 'showUartLabels', 'overlay']) {
     $(id).addEventListener('change', () => pushView());
   }
   $('withAvg').addEventListener('change', requestMetrics);
@@ -1255,6 +1295,10 @@ function init() {
     $(id).addEventListener('change', updateStorageEstimate);
   }
 
+  $('butCloseChartUart').addEventListener('click', () => {
+    state.chartUartOpen = false;
+    updateChartUartDetail();
+  });
   $('uartList').addEventListener('scroll', () => renderUartList(false));
   $('uartList').addEventListener('click', (e) => {
     const row = e.target.closest('.uart-row');

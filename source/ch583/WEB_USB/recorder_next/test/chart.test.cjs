@@ -13,6 +13,7 @@ const workerSource = fs.readFileSync(path.join(root, 'src/worker.js'), 'utf8');
 class MockContext2D {
   constructor() { this.commands = []; }
   setTransform() {}
+  setLineDash() {}
   beginPath() { this.commands.push(['beginPath']); }
   moveTo(...args) { this.commands.push(['moveTo', ...args]); }
   lineTo(...args) { this.commands.push(['lineTo', ...args]); }
@@ -38,6 +39,7 @@ function loadWorker() {
   const sandbox = {
     self: { postMessage: (message) => messages.push(message) },
     OffscreenCanvas: MockOffscreenCanvas,
+    TextDecoder, TextEncoder,
     setTimeout: () => 0,
   };
   const context = vm.createContext(sandbox);
@@ -51,7 +53,8 @@ function loadWorker() {
       },
       xGeometry() {
         resetStore(64);
-        for (let n = 0; n < 4; n++) store.append(1200 + n, n, n & 1);
+        // Fixed voltage, increasing signed current.
+        for (let n = 0; n < 4; n++) store.append(1200, n - 2, n & 1);
         view = { ...view, width: 320, height: 200, showDio: true };
         ensureCanvas();
         const layout = chartLayout();
@@ -61,7 +64,31 @@ function loadWorker() {
         ctx.commands.length = 0;
         drawOverview({ from: store.startAbs, to: store.endAbs }, layout);
         const overview = ctx.commands.find((command) => command[0] === 'strokeRect');
-        return { layout, traceX, overview };
+        const levels = ctx.commands.filter(([op, x]) => op === 'moveTo' && x > layout.plotLeft)
+          .map((command) => command[2]);
+        return { layout, traceX, overview, levels };
+      },
+      uartLabels(enabled, crowded = false) {
+        resetStore(128);
+        for (let n = 0; n < 128; n++) store.append(1200, n, 0);
+        const encoder = new TextEncoder();
+        const add = (abs, text) => uart.append(abs, abs / pps(), encoder.encode(text));
+        add(6, '=\\r\\nLoRa\\r\\n869.525 M');
+        const unicode = encoder.encode('Журнал');
+        uart.append(52, 52 / pps(), unicode.subarray(0, 1));
+        uart.append(53, 53 / pps(), unicode.subarray(1));
+        if (crowded) for (let n = 55; n < 78; n++) add(n, 'Extra long message ' + n);
+        add(86, 'A'.repeat(100));
+        add(111, 'LOAD READY');
+        view = { ...view, width: 640, height: 360, showUartLabels: enabled,
+          selectedUartAbs: crowded ? 55 : null };
+        ensureCanvas();
+        ctx.commands.length = 0;
+        const range = { from: 0, to: 128 };
+        const layout = chartLayout(range);
+        drawUartLabels(range, layout);
+        drawUartMarkers(range, layout);
+        return { layout, commands: ctx.commands };
       },
       selectedZero() {
         resetStore(64);
@@ -119,6 +146,13 @@ test('trace and overview use the same plot X extent', () => {
   assert.ok(Math.abs(overview[3] - (layout.plotWidth - 1)) < 0.01);
 });
 
+test('the overview follows current even when voltage is flat', () => {
+  const { context } = loadWorker();
+  const { levels } = context.__chartHarness.xGeometry();
+  assert.ok(levels.length >= 2);
+  assert.ok(levels[0] > levels.at(-1), 'increasing current must move the trace up');
+});
+
 test('hiding DIO gives the analog traces its height without moving the overview', () => {
   const { context } = loadWorker();
   const withDio = context.__chartHarness.layout(320, 200, true);
@@ -127,6 +161,33 @@ test('hiding DIO gives the analog traces its height without moving the overview'
   assert.ok(withoutDio.iArea.bottom - withoutDio.iArea.top > withDio.iArea.bottom - withDio.iArea.top);
   assert.ok(withoutDio.uArea.bottom - withoutDio.uArea.top > withDio.uArea.bottom - withDio.uArea.top);
   assert.equal(withoutDio.uArea.bottom, withoutDio.axisTop);
+});
+
+test('UART labels keep text after CRLF, decode split UTF-8 and can be hidden', () => {
+  const { context } = loadWorker();
+  const shown = context.__chartHarness.uartLabels(true);
+  const labels = shown.commands.filter(([op, , , y]) => op === 'fillText' && y < shown.layout.plotTop)
+    .map(([, text]) => text);
+  assert.ok(labels.includes('= · LoRa · 869.525 M'));
+  assert.ok(labels.includes('Журнал'));
+  assert.ok(labels.includes('LOAD READY'));
+  assert.ok(labels.some((text) => /^A+…$/.test(text)));
+  const hidden = context.__chartHarness.uartLabels(false);
+  assert.equal(hidden.layout.uartLabelRows, 0);
+  assert.ok(!hidden.commands.some(([op, text]) => op === 'fillText' && text.includes('LoRa')));
+  assert.ok(hidden.commands.some(([op, , y]) => op === 'moveTo' && y === hidden.layout.axisTop + 1));
+});
+
+test('crowded UART labels do not overlap and the selected packet has priority', () => {
+  const { context } = loadWorker();
+  const { layout, commands } = context.__chartHarness.uartLabels(true, true);
+  assert.ok(commands.some(([op, text]) => op === 'fillText' && text.startsWith('UART · ')));
+  const boxes = commands.filter(([op]) => op === 'fillRect');
+  assert.ok(boxes.length >= 2 && boxes.length < 20);
+  for (const [, left, y, width] of boxes) {
+    assert.ok(left >= layout.plotLeft && left + width <= layout.plotRight);
+    assert.ok(!boxes.some((box) => box[2] === y && box[1] > left && box[1] < left + width));
+  }
 });
 
 test('selected UART absolute pair zero draws a vertical marker and label', () => {

@@ -33,7 +33,8 @@ let statusSnapshots = [];
 let device = {};
 
 let vp = { from: 0, to: 64, autoAll: true, follow: false };
-let view = { width: 1000, height: 520, dpr: 1, showDio: true, showPoints: true, showRange: true, showGrid: true, overlay: false, selectedUartAbs: null };
+let view = { width: 1000, height: 520, dpr: 1, showDio: true, showPoints: true, showRange: true, showGrid: true,
+  overlay: false, showUartLabels: true, selectedUartAbs: null };
 let canvas = null;
 let ctx = null;
 let canvasW = 0;
@@ -286,13 +287,18 @@ function computeScales(cols) {
   return { u: make(uLo, uHi, ku), i: make(iLo, iHi, ki) };
 }
 
-function chartLayout() {
+function chartLayout(range) {
   const width = Math.max(1, Number(view.width) || 1);
   const height = Math.max(1, Number(view.height) || 1);
   const plotLeft = Math.min(view.overlay ? 66 : 46, width * 0.18);
   const rightMargin = Math.min(70, width * 0.22);
   const plotWidth = Math.max(1, width - plotLeft - rightMargin);
-  const plotTop = Math.min(21, Math.floor(height * 0.12));
+  let uartLabelRows = 0;
+  if (view.showUartLabels && range && uart.count && height >= 145 && plotWidth >= 72) {
+    const first = uart.metaIndex(uart.lowerBoundAbs(range.from));
+    if (first >= 0 && uart.abs[first] < range.to) uartLabelRows = height >= 240 ? 2 : 1;
+  }
+  const plotTop = uartLabelRows ? 5 + uartLabelRows * 15 : Math.min(21, Math.floor(height * 0.12));
   const overviewTop = height - Math.min(32, Math.floor(height * 0.18));
   const axisTop = overviewTop - Math.min(27, Math.floor(height * 0.17));
   const signalHeight = axisTop - plotTop;
@@ -304,7 +310,7 @@ function chartLayout() {
   const iBottom = plotTop + (analogHeight - gap) * 0.53;
   return {
     width, height, plotLeft, plotWidth, plotRight: plotLeft + plotWidth,
-    plotTop, axisTop, overviewTop,
+    plotTop, axisTop, overviewTop, uartLabelRows,
     iArea: { top: plotTop, bottom: iBottom },
     uArea: { top: iBottom + gap, bottom: analogBottom },
     overlayArea: { top: plotTop, bottom: analogBottom },
@@ -535,27 +541,27 @@ function drawOverview(range, layout) {
   if (store && store.length) {
     const cols = store.buildColumns(store.startAbs, store.endAbs, Math.max(2, Math.floor(layout.plotWidth / 2)));
     let lo = Infinity, hi = -Infinity;
-    const k = calib.k_bus_mv_per_code;
+    const k = calib.k_shunt_ma_per_code;
     for (let c = 0; c < cols.columns; c++) {
       if (!cols.count[c]) continue;
-      lo = Math.min(lo, cols.minU[c] * k);
-      hi = Math.max(hi, cols.maxU[c] * k);
+      lo = Math.min(lo, cols.minI[c] * k);
+      hi = Math.max(hi, cols.maxI[c] * k);
     }
     if (Number.isFinite(lo)) {
       const span = Math.max(1e-9, hi - lo);
       const pw = layout.plotWidth / cols.columns;
       const top = area.top + 4;
       const bottom = area.bottom - 3;
-      ctx.strokeStyle = 'rgba(246,211,101,.72)';
+      ctx.strokeStyle = 'rgba(118,227,156,.72)';
       ctx.lineWidth = 1;
       ctx.beginPath();
       for (let c = 0; c < cols.columns; c++) {
         if (!cols.count[c]) continue;
-        const y0 = bottom - (cols.minU[c] * k - lo) / span * (bottom - top);
-        const y1 = bottom - (cols.maxU[c] * k - lo) / span * (bottom - top);
+        const y0 = bottom - (cols.minI[c] * k - lo) / span * (bottom - top);
+        const y1 = bottom - (cols.maxI[c] * k - lo) / span * (bottom - top);
         const x = layout.plotLeft + c * pw + pw * 0.5;
         ctx.moveTo(x, y0);
-        ctx.lineTo(x, y1);
+        ctx.lineTo(x, Math.min(y1, y0 - 1));
       }
       ctx.stroke();
     }
@@ -566,14 +572,106 @@ function drawOverview(range, layout) {
   const x1 = layout.plotLeft + (range.to - start) / total * layout.plotWidth;
   const left = Math.max(layout.plotLeft, Math.min(layout.plotRight, x0));
   const right = Math.max(left, Math.min(layout.plotRight, x1));
-  ctx.fillStyle = 'rgba(246,211,101,.08)';
+  ctx.fillStyle = 'rgba(118,227,156,.08)';
   ctx.fillRect(left, area.top + 2, Math.max(0, right - left), Math.max(1, area.bottom - area.top - 4));
-  ctx.strokeStyle = '#f6d365';
+  ctx.strokeStyle = '#76e39c';
   ctx.lineWidth = 1;
   ctx.strokeRect(left + 0.5, area.top + 2.5, Math.max(1, right - left - 1), Math.max(1, area.bottom - area.top - 5));
   ctx.fillStyle = '#9aaab8';
   ctx.font = '10px Consolas, monospace';
   ctx.fillText('обзор', 4, area.top + (area.bottom - area.top) / 2 + 3);
+}
+
+function uartMarkerX(abs, range, layout) {
+  return layout.plotLeft + (abs - range.from) / Math.max(1, range.to - range.from) * layout.plotWidth;
+}
+
+function selectedUartInRange(range) {
+  const abs = view.selectedUartAbs;
+  return Number.isFinite(abs) && abs >= range.from && abs < range.to
+    && abs >= store.startAbs && abs < store.endAbs ? abs : null;
+}
+
+function uartCompactText(text) {
+  return text.split(/[\r\n]+/)
+    .map((line) => line.replace(/[\x00-\x1f\x7f-\x9f\ufffd]+/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter(Boolean).join(' · ');
+}
+
+function uartLabelPreview(decoder, idx) {
+  const offset = uart.offset[idx];
+  const decode = (from, length) => {
+    const at = from % uart.maxBytes;
+    const first = Math.min(length, uart.maxBytes - at);
+    const text = decoder.decode(uart.data.subarray(at, at + first), { stream: true });
+    return first < length
+      ? text + decoder.decode(uart.data.subarray(0, length - first), { stream: true }) : text;
+  };
+  // Up to three preceding bytes recover a UTF-8 character split across packets.
+  const lead = Math.max(uart.offset[uart.head], offset - 3);
+  if (lead < offset) decode(lead, offset - lead);
+  const prefix = decode(offset, Math.min(uart.length[idx], 128));
+  decoder.decode(); // Reset for the next preview; don't display a partially read character.
+  return uartCompactText(prefix);
+}
+
+function fitUartLabel(text, maxWidth) {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  const chars = Array.from(text);
+  let lo = 0, hi = chars.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (ctx.measureText(chars.slice(0, mid).join('') + '…').width <= maxWidth) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo ? chars.slice(0, lo).join('').trimEnd() + '…' : '';
+}
+
+function drawUartLabels(range, layout) {
+  if (!layout.uartLabelRows) return;
+  const rows = Array.from({ length: layout.uartLabelRows }, () => []);
+  const decoder = new TextDecoder('utf-8');
+  ctx.font = '11px "Segoe UI", sans-serif';
+  ctx.textAlign = 'left';
+  const add = (abs, text, selected = false) => {
+    if (!text) return;
+    text = fitUartLabel(text, Math.min(220, layout.plotWidth - 10));
+    if (!text) return;
+    const x = uartMarkerX(abs, range, layout);
+    const width = Math.ceil(ctx.measureText(text).width) + 8;
+    const left = Math.max(layout.plotLeft, Math.min(layout.plotRight - width, x + 3));
+    const row = rows.find((items) => items.every((it) => left + width + 5 <= it.left || it.left + it.width + 5 <= left));
+    if (row) row.push({ x, left, width, text, selected });
+  };
+  const selected = selectedUartInRange(range);
+  if (selected !== null) add(selected, 'UART · ' + (selected / pps()).toFixed(4) + ' с', true);
+  // Sample visible packets before decoding so cost is bounded by the plot width.
+  const limit = Math.max(1, Math.min(120, Math.floor(layout.plotWidth / 12)));
+  uart.forEachInRange(range.from, Math.ceil(range.to) - 1, (abs, _t, _logical, idx) => {
+    if (abs !== selected) add(abs, uartLabelPreview(decoder, idx));
+  }, limit);
+
+  ctx.strokeStyle = 'rgba(184,148,255,.32)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([3, 5]);
+  ctx.beginPath();
+  for (const row of rows) for (const it of row) {
+    if (it.selected) continue;
+    const x = Math.round(it.x) + 0.5;
+    ctx.moveTo(x, layout.plotTop);
+    ctx.lineTo(x, layout.axisTop);
+  }
+  ctx.stroke();
+  ctx.setLineDash([]);
+  rows.forEach((items, row) => {
+    const y = 2 + row * 15;
+    for (const it of items) {
+      ctx.fillStyle = it.selected ? '#44345d' : '#231c30';
+      ctx.fillRect(it.left, y, it.width, 14);
+      ctx.fillStyle = it.selected ? '#f2eaff' : '#d8c2f6';
+      ctx.fillText(it.text, it.left + 4, y + 11);
+    }
+  });
 }
 
 function drawUartMarkers(range, layout) {
@@ -587,7 +685,7 @@ function drawUartMarkers(range, layout) {
   ctx.lineWidth = 1;
   ctx.beginPath();
   uart.forEachInRange(range.from, Math.ceil(range.to) - 1, (abs) => {
-    const x = layout.plotLeft + (abs - range.from) / Math.max(1, range.to - range.from) * layout.plotWidth;
+    const x = uartMarkerX(abs, range, layout);
     ctx.moveTo(Math.round(x) + 0.5, y0);
     ctx.lineTo(Math.round(x) + 0.5, y1);
   }, Math.max(1, Math.min(800, Math.floor(layout.plotWidth))));
@@ -595,10 +693,9 @@ function drawUartMarkers(range, layout) {
 }
 
 function drawSelectedUart(range, layout) {
-  if (view.selectedUartAbs === null || view.selectedUartAbs === undefined) return;
-  const abs = Number(view.selectedUartAbs);
-  if (!Number.isFinite(abs) || abs < range.from || abs >= range.to || abs < store.startAbs || abs >= store.endAbs) return;
-  const x = layout.plotLeft + (abs - range.from) / Math.max(1, range.to - range.from) * layout.plotWidth;
+  const abs = selectedUartInRange(range);
+  if (abs === null) return;
+  const x = uartMarkerX(abs, range, layout);
   ctx.strokeStyle = 'rgba(7,12,18,.9)';
   ctx.lineWidth = 3;
   ctx.beginPath();
@@ -612,7 +709,7 @@ function drawSelectedUart(range, layout) {
   ctx.lineTo(Math.round(x) + 0.5, layout.axisTop);
   ctx.stroke();
 
-  if (layout.plotTop < 17) return;
+  if (layout.uartLabelRows || layout.plotTop < 17) return;
   const label = 'UART · ' + (abs / pps()).toFixed(4) + ' с';
   ctx.font = '10px Consolas, monospace';
   const w = ctx.measureText(label).width + 10;
@@ -651,7 +748,7 @@ function renderFrame(extra = {}) {
   }
   clampViewport();
   const range = currentRange();
-  const layout = chartLayout();
+  const layout = chartLayout(range);
   const t0 = C.now();
   const cols = range.to > range.from
     ? store.buildColumns(range.from, range.to, Math.max(2, Math.floor(layout.plotWidth)))
@@ -697,6 +794,7 @@ function renderFrame(extra = {}) {
   }
 
   if (layout.dioArea && cols) drawDio(cols, layout.dioArea, layout);
+  drawUartLabels(range, layout);
   drawSelectedUart(range, layout);
   drawTimeAxis(range, layout);
   drawUartMarkers(range, layout);
@@ -728,6 +826,7 @@ function renderFrame(extra = {}) {
         height: layout.height,
         plotLeft: layout.plotLeft,
         plotWidth: layout.plotWidth,
+        plotTop: layout.plotTop,
         axisTop: layout.axisTop,
         overviewTop: layout.overviewTop,
       },

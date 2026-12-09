@@ -124,6 +124,22 @@
     background: #0c1219; border: 0; border-radius: 0; cursor: crosshair; touch-action: none;
   }
 
+  #chartUartDetail {
+    position: absolute; z-index: 1; display: flex; flex-direction: column; width: max-content;
+    max-width: min(390px, calc(100% - 16px)); background: #211a2ef5; color: var(--text);
+    border: 1px solid #7f63a6; border-radius: 6px; box-shadow: 0 4px 14px #0007;
+  }
+  #chartUartDetail[data-side="left"] { transform: translateX(-100%); }
+  .chart-uart-head {
+    display: flex; flex: 0 0 auto; justify-content: space-between; align-items: center;
+    gap: 8px; padding: 3px 6px 3px 8px; color: var(--UART); border-bottom: 1px solid #44345d;
+  }
+  #butCloseChartUart { padding: 1px 5px; }
+  #chartUartText {
+    margin: 0; padding: 6px 8px; min-height: 0; overflow: auto; overscroll-behavior: contain;
+    white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; font: 12px/1.35 Consolas, monospace;
+  }
+
   #emptyChart {
     position: absolute; inset: 12px 12px 45px; display: grid; place-content: center;
     justify-items: center; text-align: center; gap: 8px; pointer-events: none;
@@ -256,14 +272,14 @@
   </div>
   <div class="connection">
     <button id="butConnect" type="button">Подключить</button>
+    <button id="butStart" class="primary" type="button" disabled>Старт</button>
+    <button id="butStop" class="danger" type="button" hidden>Стоп</button>
     <span id="devInfo" class="muted" hidden>прибор не подключён</span>
   </div>
   <span id="captureInfo">Нет данных</span>
   <span class="top-spacer"></span>
   <button id="statusAlert" type="button" hidden aria-live="polite"></button>
   <nav class="top-actions" aria-label="Действия и меню">
-    <button id="butStart" class="primary" type="button" disabled>Старт</button>
-    <button id="butStop" class="danger" type="button" hidden>Стоп</button>
     <details id="fileMenu" class="menudetails">
       <summary>Файл</summary>
       <div class="menu-pop">
@@ -307,6 +323,7 @@
         <label><input id="showRange" type="checkbox" checked> Размах min/max</label>
         <label><input id="showPoints" type="checkbox" checked> Точки</label>
         <label><input id="showGrid" type="checkbox" checked> Сетка</label>
+        <label><input id="showUartLabels" type="checkbox" checked> Подписи UART на графике</label>
         <label><input id="overlay" type="checkbox"> Совместить U и I (свои шкалы)</label>
       </div>
       <div class="menu-separator" role="separator"></div>
@@ -324,6 +341,13 @@
   <section id="chartArea" aria-label="График измерений">
     <div id="chartWrap">
       <canvas id="chart" aria-label="График напряжения, тока и цифровых линий"></canvas>
+      <div id="chartUartDetail" role="region" aria-labelledby="chartUartTitle" hidden>
+        <div class="chart-uart-head">
+          <span id="chartUartTitle">UART</span>
+          <button id="butCloseChartUart" type="button" aria-label="Закрыть текст UART на графике" title="Закрыть">×</button>
+        </div>
+        <pre id="chartUartText" tabindex="0"></pre>
+      </div>
       <div id="emptyChart">
         <strong>Нет записи</strong>
         <p>Подключите прибор, откройте файл или попробуйте демо.</p>
