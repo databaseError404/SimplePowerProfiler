@@ -100,7 +100,16 @@
   }
   .viewbar .divider { width: 1px; height: 22px; margin: 0 2px; background: var(--line); }
   #butZoomIn, #butZoomOut { min-width: 33px; padding-inline: 8px; }
+  .follow-tools { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
   .follow-label { white-space: nowrap; }
+  #triggerMenu .menu-pop { left: 0; right: auto; width: min(300px, calc(100vw - 16px)); }
+  #triggerMenu[data-enabled="true"] > summary { color: #ff9cb2; border-color: #b35470; background: #422638; }
+  .trigger-grid { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 5px 8px; }
+  .trigger-grid input, .trigger-grid select { width: 122px; }
+  #butTriggerPick { grid-column: 1 / -1; }
+  .trigger-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  #triggerInfo, #triggerPickHint { color: #ff9cb2; }
+  #triggerInfo:empty, #triggerPickHint:empty { display: none; }
   .fit-short { display: none; }
   #butUartToggle { color: var(--UART); border-color: #51416f; }
   #butUartToggle[aria-expanded="true"] { background: #322747; border-color: #9d7dc9; }
@@ -115,6 +124,17 @@
   #curDio { color: var(--DIO); }
   #progress { flex: 0 1 auto; min-width: 0; overflow: hidden; color: #d2c1f5; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
   #progress:empty { display: none; }
+  #butMeasure[aria-pressed="true"] { background: #205a79; border-color: var(--focus); }
+  .readout-bar {
+    display: flex; flex: 0 0 auto; align-items: center; flex-wrap: wrap; gap: 4px 14px;
+    min-height: 26px; padding: 3px 9px; border-bottom: 1px solid var(--line); background: #131c25;
+    font-size: 12px;
+  }
+  #windowAvg, #measureBar { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+  #avgI { color: var(--I); }
+  #avgU { color: var(--U); }
+  #measureBar button { padding: 2px 6px; }
+  #measureSummary:empty, #measureStatus:empty { display: none; }
 
   #workspace { position: relative; display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
   #chartArea { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; }
@@ -123,6 +143,42 @@
     position: absolute; inset: 0; display: block; width: 100%; height: 100%;
     background: #0c1219; border: 0; border-radius: 0; cursor: crosshair; touch-action: none;
   }
+
+  #measureOverlay { position: absolute; inset: 0; pointer-events: none; }
+  #measureBand { position: absolute; background: #8bc8ff20; }
+  #measureResult {
+    position: absolute;
+    /* Центр — между курсорами, но на тесном интервале карточка остаётся читаемой. */
+    --card-width: min(330px, max(225px, calc(var(--ab-width) - 8px)), calc(var(--plot-width) - 8px));
+    width: var(--card-width);
+    left: clamp(calc(var(--plot-left) + 4px), calc(var(--ab-center) - var(--card-width) / 2),
+      calc(var(--plot-left) + var(--plot-width) - var(--card-width) - 4px));
+    padding: 5px 8px; overflow: hidden; overflow-wrap: anywhere;
+    background: #15202af5; color: var(--text); border: 1px solid #486279; border-radius: 5px;
+    box-shadow: 0 2px 8px #0006; font: 11px/1.35 Consolas, monospace;
+  }
+  .measure-result-extra { margin-top: 3px; padding-top: 3px; border-top: 1px solid var(--line); }
+  #measureResult[data-compact] .measure-result-extra { display: none; }
+  .measure-marker { position: absolute; border-left: 2px solid; color: var(--focus); }
+  #measureB { color: #ffb585; border-left-style: dashed; }
+  .measure-tag {
+    position: absolute; top: 2px; left: 4px; padding: 1px 5px; border: 1px solid;
+    border-radius: 4px; white-space: nowrap; background: #15202a; user-select: none;
+    font: 11px/1.3 Consolas, monospace; touch-action: none;
+  }
+  #measureB .measure-tag { top: 22px; }
+  .measure-marker[data-side="left"] .measure-tag { left: auto; right: 6px; }
+  #chartWrap.measuring .measure-tag { pointer-events: auto; cursor: ew-resize; }
+
+  #triggerGuide {
+    position: absolute; height: 0; border-top: 1px dashed #ff668b; pointer-events: none;
+  }
+  #triggerGuideLabel, #triggerGuidePreview {
+    position: absolute; right: 3px; top: 0; transform: translateY(-50%);
+    color: #ffadc1; background: #352030; border: 1px solid #aa5270; border-radius: 4px;
+    padding: 1px 5px; font: 11px/1.35 Consolas, monospace; white-space: nowrap;
+  }
+  #triggerGuideLabel { pointer-events: auto; }
 
   #chartUartDetail {
     position: absolute; z-index: 1; display: flex; flex-direction: column; width: max-content;
@@ -226,6 +282,7 @@
     .topbar { z-index: 3; min-height: 0; }
     .menudetails { position: static; }
     .menu-pop { right: 7px; max-height: calc(100dvh - 125px); }
+    #triggerMenu .menu-pop { left: 7px; }
     .identity { flex: 1 1 auto; gap: 7px; }
     h1 { font-size: 15px; }
     .connection { flex: 0 0 auto; }
@@ -312,7 +369,39 @@
   <button id="butFit" type="button" aria-label="Весь буфер" title="Показать весь буфер"><span class="fit-wide">Весь буфер</span><span class="fit-short">Всё</span></button>
   <button id="butZoomIn" type="button" aria-label="Увеличить масштаб" title="Увеличить">+</button>
   <button id="butZoomOut" type="button" aria-label="Уменьшить масштаб" title="Уменьшить">−</button>
-  <label class="follow-label"><input id="follow" type="checkbox"> К новым</label>
+  <div class="follow-tools" role="group" aria-label="Автообновление графика">
+    <label class="follow-label"><input id="follow" type="checkbox"> К новым</label>
+    <details id="triggerMenu" class="menudetails">
+      <summary>Триггер</summary>
+      <form id="triggerForm" class="menu-pop" aria-label="Настройка триггера">
+        <div class="trigger-grid">
+          <label for="triggerSource">Источник</label>
+          <select id="triggerSource">
+            <option value="i">Ток (I)</option><option value="u">Напряжение (U)</option>
+            <option value="d0">DIO0</option><option value="d1">DIO1</option>
+            <option value="d2">DIO2</option><option value="d3">DIO3</option>
+            <option value="d4">DIO4</option><option value="d5">DIO5</option>
+            <option value="d6">DIO6</option><option value="d7">DIO7</option>
+          </select>
+          <label for="triggerEdge">Фронт</label>
+          <select id="triggerEdge"><option value="rising">↑ Нарастающий</option><option value="falling">↓ Спадающий</option></select>
+          <label for="triggerLevel" id="triggerLevelLabel">Порог, мА</label>
+          <input id="triggerLevel" type="number" step="any" value="0" required>
+          <button id="butTriggerPick" type="button" disabled>Указать порог на графике</button>
+          <span>Окно по графику</span>
+          <output id="triggerWindowReadout" class="mono" aria-live="off">По первому кадру</output>
+          <label for="triggerPre">До фронта, %</label>
+          <input id="triggerPre" type="number" min="0" max="90" step="1" value="25" required>
+        </div>
+        <div class="trigger-actions">
+          <button id="butTriggerApply" class="primary" type="submit">Включить</button>
+          <button id="butTriggerOff" type="button" disabled>Выключить</button>
+        </div>
+        <p class="menu-help">Триггер берёт ширину видимого окна. Чтобы изменить её, поменяйте масштаб и снова включите триггер. «К новым» и ручная навигация возвращают обычный просмотр.</p>
+        <p id="triggerWindowHint" class="menu-help" role="status" hidden>Окно слишком широкое для триггера. Приблизьте график.</p>
+      </form>
+    </details>
+  </div>
   <span class="divider" aria-hidden="true"></span>
   <label><input id="showDio" type="checkbox" checked> DIO</label>
   <button id="butUartToggle" type="button" aria-controls="uartPanel" aria-expanded="false" aria-label="Показать панель UART">UART<span id="uartCount" hidden aria-label="Пакеты UART">0</span></button>
@@ -329,18 +418,54 @@
       <div class="menu-separator" role="separator"></div>
       <p class="menu-help">Колесо — масштаб к курсору; перетаскивание — сдвиг. Двойной клик — весь буфер. Клик по полосе обзора центрирует видимое окно.</p>
       <p class="menu-help">При агрегации линия показывает среднее, полупрозрачная область — min/max. Узкие импульсы DIO сохраняются.</p>
+      <p class="menu-help">Измерить (M): поставьте A и B щелчками. Результат виден между курсорами. Перетаскивайте за линию или подпись. Esc скрывает измерение, не сбрасывая курсоры.</p>
     </div>
   </details>
+  <button id="butMeasure" type="button" aria-pressed="false" aria-keyshortcuts="M" title="Курсоры A/B (M)" disabled>Измерить</button>
   <span id="curInfo" aria-label="Показания в позиции курсора">
     <span id="curT">t —</span><span id="curI">I —</span><span id="curU">U —</span><span id="curDio">DIO —</span>
   </span>
   <span id="progress" role="status" aria-live="polite"></span>
 </div>
 
+<div class="readout-bar" aria-label="Средние и измерения графика">
+  <div id="windowAvg" aria-label="Средние в видимом окне">
+    <span class="muted">Средние в окне</span><span id="avgI" class="mono">I —</span><span id="avgU" class="mono">U —</span>
+  </div>
+  <span id="triggerInfo" class="mono"></span>
+  <span id="triggerPickHint" role="status"></span>
+  <div id="measureBar" hidden>
+    <span id="measureSummary" class="mono" title="Подробные значения: Статистика → Измерение A/B"></span>
+    <button id="butMeasurePeaks" type="button" title="A — минимум тока, B — максимум тока в видимом окне">A/B по min/max I</button>
+    <button id="butMeasureClear" type="button">Сбросить A/B</button>
+    <button id="butMeasureCopy" type="button">Копировать</button>
+    <span id="measureStatus" class="muted" role="status"></span>
+  </div>
+</div>
+
 <main id="workspace">
   <section id="chartArea" aria-label="График измерений">
     <div id="chartWrap">
       <canvas id="chart" aria-label="График напряжения, тока и цифровых линий"></canvas>
+      <div id="measureOverlay" hidden>
+        <div id="measureBand" aria-hidden="true" hidden></div>
+        <div id="measureResult" role="group" aria-label="Результаты измерения A/B" hidden>
+          <div id="measureResultTime"></div>
+          <div id="measureResultDelta"></div>
+          <div class="measure-result-extra">
+            <div id="measureResultI"></div>
+            <div id="measureResultU"></div>
+            <div id="measureResultEnergy"></div>
+            <div id="measureResultCounts"></div>
+          </div>
+        </div>
+        <div id="measureA" class="measure-marker" aria-hidden="true" hidden><span class="measure-tag" data-cursor="a"></span></div>
+        <div id="measureB" class="measure-marker" aria-hidden="true" hidden><span class="measure-tag" data-cursor="b"></span></div>
+      </div>
+      <div id="triggerGuide" hidden>
+        <button id="triggerGuideLabel" type="button" title="Выбрать новый порог на графике"></button>
+        <span id="triggerGuidePreview" aria-hidden="true" hidden></span>
+      </div>
       <div id="chartUartDetail" role="region" aria-labelledby="chartUartTitle" hidden>
         <div class="chart-uart-head">
           <span id="chartUartTitle">UART</span>
@@ -425,7 +550,6 @@
   </div>
   <div class="dialog-body">
     <h2>Метрики видимого окна</h2>
-    <label class="hint"><input id="withAvg" type="checkbox"> Считать средние</label>
     <div class="metrics">
       <div class="stat"><span>Пар в окне</span><b id="mwPairs">—</b></div>
       <div class="stat"><span>U min … max</span><b id="mwU">—</b></div>
@@ -434,6 +558,19 @@
       <div class="stat"><span>DIO: активные биты, смены</span><b id="mwDio">—</b></div>
       <div class="stat"><span>U во всём буфере</span><b id="maU">—</b></div>
       <div class="stat"><span>I во всём буфере</span><b id="maI">—</b></div>
+    </div>
+    <h2 id="measureStatsTitle" hidden>Измерение A/B</h2>
+    <div id="measureStats" class="metrics" hidden>
+      <div class="stat"><span>Курсор A: t · I · U</span><b id="abA">—</b></div>
+      <div class="stat"><span>Курсор B: t · I · U</span><b id="abB">—</b></div>
+      <div class="stat"><span>Δt, 1/Δt (если Δt — период)</span><b id="abTime">—</b></div>
+      <div class="stat"><span>B − A: ΔI · ΔU</span><b id="abDelta">—</b></div>
+      <div class="stat"><span>I: min … max · среднее</span><b id="abI">—</b></div>
+      <div class="stat"><span>U: min … max · среднее</span><b id="abU">—</b></div>
+      <div class="stat"><span>Заряд между A и B</span><b id="abCharge">—</b></div>
+      <div class="stat"><span>Средняя мощность U×I</span><b id="abPower">—</b></div>
+      <div class="stat"><span>Пар (включая A и B)</span><b id="abPairs">—</b></div>
+      <div class="stat"><span>DIO: смены маски</span><b id="abDio">—</b></div>
     </div>
     <h2>Состояние и счётчики</h2>
     <div class="metrics">

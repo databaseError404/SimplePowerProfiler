@@ -41,6 +41,9 @@ const state = {
   demoRunning: false,
 };
 
+const measurement = { active: false, a: null, b: null, result: null, revision: 0, raf: 0, peakId: 0, peakRevision: -1 };
+const triggerMode = { settings: null, engaged: false, id: 0, pickSource: null, pickLevel: null };
+
 const SPEEDS = [
   [50, '50 мкс · 10 000 пар/с (нужен clk ≥ 1400)'],
   [84, '84 мкс · 5 952 пары/с'],
@@ -363,6 +366,8 @@ async function startRecording() {
   $('stSource').textContent = 'живое измерение';
   resetUartView();
   clearSample();
+  setTriggerPick(null);
+  resetMeasurement();
   updateCaptureControls();
   const capacity = capacityForConfig();
   let uartCfgAttempted = false;
@@ -376,6 +381,8 @@ async function startRecording() {
       capacity,
     });
     await ready;
+    if (triggerMode.settings?.windowMs) sendTriggerSettings(triggerMode.settings);
+    else if (triggerMode.settings) $('triggerInfo').textContent = 'Триггер: ждём первый кадр записи';
     // Приём включаем до CFG: поток может начаться сразу после ответа прибора.
     worker.postMessage({ type: 'arm' });
     const frd = await sendCmd(new Uint8Array([1, CMD.FRD, 2]), CMD.FRD);
@@ -429,6 +436,7 @@ async function startRecording() {
 async function stopRecording(silent = false) {
   if (!state.recording || state.stopping || state.starting) return;
   state.stopping = true;
+  setTriggerPick(null);
   state.stopAcknowledged = true;
   updateCaptureControls();
   clearInterval(state.statusTimer);
@@ -496,6 +504,8 @@ function updateCaptureControls() {
   $('butSave').disabled = $('butSavePprec').disabled = replacing || stopping || !stats?.pairs;
   $('butUartJson').disabled = $('butUartCsv').disabled = replacing || stopping || !stats?.uartPackets;
   $('emptyChart').hidden = locked || !!stats?.pairs;
+  updateMeasureAvailability();
+  updateTriggerControls();
   setConfigDisabled(locked);
 
   const status = $('runStatus');
@@ -529,7 +539,15 @@ function captureDuration(s) {
 
 function renderStats(s) {
   if (!s) return;
+  const previous = state.stats;
   state.stats = s;
+  if (previous && !state.lastFrame?.trigger && ['a', 'b'].some((key) => {
+    const abs = measurement[key];
+    return abs !== null && abs >= previous.absoluteStart && abs < s.absoluteStart;
+  })) {
+    // Do not display a partial interval after the ring overwrites one end.
+    requestMeasurement();
+  }
   $('stPairs').textContent = int(s.pairs);
   $('stReceived').textContent = int(s.received) + ' / ' + int(s.evicted);
   $('stRate').textContent = int(captureRate(s));
@@ -563,16 +581,31 @@ function drawFrame(m) {
   ctx2d.clearRect(0, 0, canvas.width, canvas.height);
   ctx2d.drawImage(m.bitmap, 0, 0, canvas.width, canvas.height);
   m.bitmap.close?.();
+  const previousTrigger = state.lastFrame?.trigger;
   state.lastFrame = m.stats;
+  const shownTrigger = m.stats.trigger;
+  if (!!shownTrigger !== !!previousTrigger || shownTrigger?.abs !== previousTrigger?.abs) {
+    // A/B belongs to one displayed window, not to the next trigger capture.
+    clearSample();
+    setMeasureCursors(null, null);
+    measurement.peakRevision = -1;
+  }
   updateChartUartDetail();
   const s = m.stats;
+  renderWindowAverage(s.windowAvg);
+  updateMeasureAvailability();
+  drawMeasureOverlay();
+  armTriggerFromFirstFrame(s);
+  updateTriggerControls();
+  drawTriggerGuide();
   const now = performance.now();
   state.frameTimes.push(now);
   while (state.frameTimes.length && now - state.frameTimes[0] > 1000) state.frameTimes.shift();
   $('stFrame').textContent = s.totalMs.toFixed(2) + ' мс · '
     + (s.raw ? 'raw' : 'LOD ' + s.level) + ' · ' + s.step.toFixed(2) + ' пар/px';
-  $('stWindow').textContent = (s.from / pps()).toFixed(3)
-    + '…' + (s.to / pps()).toFixed(3) + ' с · ' + int(s.to - s.from) + ' пар' + (s.autoAll ? ' · весь буфер' : '');
+  $('stWindow').textContent = (s.from / s.pps).toFixed(3)
+    + '…' + (s.to / s.pps).toFixed(3) + ' с · ' + int(s.to - s.from) + ' пар'
+    + (s.trigger ? ' · триггер' : s.autoAll ? ' · весь буфер' : '');
   $('stView').textContent = s.dots ? 'точки отсчётов' : (s.exact ? 'точный уровень' : 'min/max');
 }
 
@@ -596,14 +629,13 @@ function pps() {
 }
 
 function renderMetrics(m) {
-  const kU = state.calib?.k_bus_mv_per_code || 0.01220703125;
-  const kI = state.calib?.k_shunt_ma_per_code
-    || C.defaultCalibration(state.cfg.shuntOhm, state.cfg.shuntRangeMv).k_shunt_ma_per_code;
+  const { k_bus_mv_per_code: kU, k_shunt_ma_per_code: kI } = m.calib;
   const w = m.win;
   $('mwPairs').textContent = int(w.pairs);
   $('mwU').textContent = w.minU === null ? '—' : fmt(w.minU * kU, 1) + ' … ' + fmt(w.maxU * kU, 1) + ' мВ';
   $('mwI').textContent = w.minI === null ? '—' : fmt(w.minI * kI, 4) + ' … ' + fmt(w.maxI * kI, 4) + ' мА';
-  $('mwAvg').textContent = w.avgU === null ? '—' : fmt(w.avgU * kU, 1) + ' мВ / ' + fmt(w.avgI * kI, 4) + ' мА';
+  $('mwAvg').textContent = w.avgU === null ? '—'
+    : 'I ' + measureValue(w.avgI * kI, 'мА') + ' · U ' + measureValue(w.avgU * kU, 'мВ');
   $('mwDio').textContent = '0x' + hex2(w.dioOr) + ', смен ' + int(w.dioChanges);
   const a = m.all;
   $('maU').textContent = a.minU === null ? '—' : fmt(a.minU * kU, 1) + ' … ' + fmt(a.maxU * kU, 1) + ' мВ';
@@ -722,8 +754,8 @@ function updateChartUartDetail() {
   const stats = state.stats;
   const abs = state.selectedUart?.abs;
   if (!state.chartUartOpen || !$('showUartLabels').checked || !frame?.layout || !stats?.pairs
-    || !Number.isFinite(abs) || abs < Math.max(frame.from, stats.absoluteStart)
-    || abs >= Math.min(frame.to, stats.absoluteEnd)) {
+    || !Number.isFinite(abs) || abs < frame.from || abs >= frame.to
+    || (!frame.trigger && (abs < stats.absoluteStart || abs >= stats.absoluteEnd))) {
     detail.hidden = true;
     return;
   }
@@ -820,12 +852,422 @@ function showUartQuery(m) {
   renderUartList(false);
 }
 
+// ---------------------------------------------------------------- measurements
+const measureFormat = new Intl.NumberFormat('ru-RU', { maximumSignificantDigits: 7 });
+function measureValue(value, unit) {
+  if (!Number.isFinite(value)) return '—';
+  const abs = Math.abs(value);
+  return (abs > 0 && abs < 1e-4 ? value.toExponential(3).replace('.', ',') : measureFormat.format(value)) + ' ' + unit;
+}
+
+function renderWindowAverage(avg) {
+  const i = 'I ' + measureValue(avg?.i_mA, 'мА');
+  const u = 'U ' + measureValue(avg?.u_mV, 'мВ');
+  if ($('avgI').textContent !== i) $('avgI').textContent = i;
+  if ($('avgU').textContent !== u) $('avgU').textContent = u;
+}
+
+function updateMeasureAvailability() {
+  const disabled = !state.stats?.pairs || !state.lastFrame?.windowAvg
+    || state.starting || state.opening || state.demoRunning;
+  $('butMeasure').disabled = $('butMeasurePeaks').disabled = disabled;
+}
+
+function isMeasureEvicted(key) {
+  const abs = measurement[key];
+  const frame = state.lastFrame;
+  if (abs === null) return false;
+  const outside = frame?.trigger ? abs < frame.from || abs >= frame.to : abs < (state.stats?.absoluteStart ?? 0);
+  return outside || (measurement.result !== null && !measurement.result[key]);
+}
+
+const measureTimestamp = (seconds) => fmt(seconds, 6).replace('.', ',') + ' с';
+
+function measureDuration(seconds) {
+  return seconds === 0 || seconds >= 1 ? measureValue(seconds, 'с')
+    : seconds >= 0.001 ? measureValue(seconds * 1000, 'мс') : measureValue(seconds * 1e6, 'мкс');
+}
+
+function renderMeasurement() {
+  const { active, a, b, result } = measurement;
+  const haveCursors = a !== null || b !== null;
+  $('butMeasure').setAttribute('aria-pressed', String(active));
+  $('chartWrap').classList.toggle('measuring', active);
+  if (!active && canvas.style.cursor) canvas.style.cursor = '';
+  $('measureBar').hidden = !active;
+  $('measureStatsTitle').hidden = $('measureStats').hidden = !active && !haveCursors;
+  $('butMeasureClear').disabled = !haveCursors;
+  const endpoint = (key) => {
+    if (measurement[key] === null) return '—';
+    if (isMeasureEvicted(key)) return 'Вне буфера';
+    const sample = result?.[key];
+    return sample ? [measureTimestamp(sample.timeSeconds), measureValue(sample.i_mA, 'мА'),
+      measureValue(sample.u_mV, 'мВ')].join(' · ') : '…';
+  };
+  const range = isMeasureEvicted('a') || isMeasureEvicted('b') ? null : result?.range;
+  const time = range ? 'Δt ' + measureDuration(range.dtSeconds) + ' · 1/Δt '
+    + (range.dtSeconds > 0 ? measureValue(1 / range.dtSeconds, 'Гц') : '—') : '—';
+  const delta = range ? 'ΔI ' + measureValue(range.deltaI_mA, 'мА')
+    + ' · ΔU ' + measureValue(range.deltaU_mV, 'мВ') : '—';
+  const analog = (min, max, mean, unit) => measureValue(min, unit) + ' … '
+    + measureValue(max, unit) + ' · ср. ' + measureValue(mean, unit);
+  const charge = range ? measureValue(range.charge_mAh * 1000, 'мкА·ч') : '—';
+  const readouts = {
+    abA: endpoint('a'), abB: endpoint('b'), abTime: time, abDelta: delta,
+    abI: range ? analog(range.minI_mA, range.maxI_mA, range.avgI_mA, 'мА') : '—',
+    abU: range ? analog(range.minU_mV, range.maxU_mV, range.avgU_mV, 'мВ') : '—',
+    abCharge: range ? charge + ' (' + measureValue(range.charge_mAh, 'мА·ч') + ')' : '—',
+    abPower: range ? measureValue(range.avgPower_mW, 'мВт') : '—',
+    abPairs: range ? int(range.pairs) : '—',
+    abDio: range ? int(range.dioChanges) : '—',
+  };
+  for (const [id, text] of Object.entries(readouts)) $(id).textContent = text;
+  if (range) {
+    $('measureResultTime').textContent = time;
+    $('measureResultDelta').textContent = delta;
+    $('measureResultI').textContent = 'I: ' + readouts.abI;
+    $('measureResultU').textContent = 'U: ' + readouts.abU;
+    $('measureResultEnergy').textContent = 'Q ' + charge + ' · P̄ ' + readouts.abPower;
+    $('measureResultCounts').textContent = 'Пар ' + readouts.abPairs + ' · Смен DIO ' + readouts.abDio;
+  }
+  const expired = ['a', 'b'].filter(isMeasureEvicted).map((key) => key.toUpperCase());
+  $('measureSummary').textContent = range ? ''
+    : expired.length ? 'Вне буфера: ' + expired.join('/')
+    : a === null ? 'Щёлкните по графику, чтобы поставить A'
+    : b === null ? 'Щёлкните, чтобы поставить B' : 'Расчёт…';
+  $('butMeasureCopy').disabled = !(result?.a || result?.b);
+  drawMeasureOverlay();
+}
+
+function drawMeasureOverlay() {
+  const frame = state.lastFrame;
+  const overlay = $('measureOverlay');
+  const { active, a, b, result } = measurement;
+  overlay.hidden = !active || !frame?.windowAvg || (a === null && b === null);
+  if (overlay.hidden) return;
+  const { width, height, plotLeft, plotWidth, plotTop, axisTop } = frame.layout;
+  const span = frame.to - frame.from;
+  const x = (abs) => plotLeft + (abs - frame.from) / span * plotWidth;
+  const pctX = (px) => px / width * 100 + '%';
+  const place = (el, left) => {
+    el.style.left = pctX(left);
+    el.style.top = plotTop / height * 100 + '%';
+    el.style.height = (axisTop - plotTop) / height * 100 + '%';
+  };
+  for (const key of ['a', 'b']) {
+    const marker = $(key === 'a' ? 'measureA' : 'measureB');
+    const abs = measurement[key];
+    marker.hidden = abs === null || isMeasureEvicted(key) || abs < frame.from || abs >= frame.to;
+    if (marker.hidden) continue;
+    const left = x(abs);
+    place(marker, left);
+    marker.dataset.side = left > width * 0.56 ? 'left' : 'right';
+    const tag = marker.firstElementChild;
+    const label = key.toUpperCase() + ' ' + measureTimestamp(abs / frame.pps);
+    if (tag.textContent !== label) tag.textContent = label;
+  }
+  const band = $('measureBand');
+  const card = $('measureResult');
+  const from = Math.max(frame.from, Math.min(a, b));
+  const to = Math.min(frame.to, Math.max(a, b));
+  const inView = a !== null && b !== null && to >= from && from < frame.to
+    && !isMeasureEvicted('a') && !isMeasureEvicted('b');
+  band.hidden = !inView || to === from;
+  if (!band.hidden) {
+    place(band, x(from));
+    band.style.width = pctX(x(to) - x(from));
+  }
+
+  const plotHeight = axisTop - plotTop;
+  card.hidden = !inView || !result?.range || plotHeight < 54 || plotWidth < 120;
+  if (card.hidden) return;
+  // Use the visible part of the selection. Coincident cursors still have a result.
+  const offset = Math.min(42, Math.max(6, plotHeight - 60));
+  card.toggleAttribute('data-compact', plotHeight < 220 || plotWidth < 225);
+  card.style.setProperty('--ab-center', pctX(x(from + (to - from) / 2)));
+  card.style.setProperty('--ab-width', pctX(x(to) - x(from)));
+  card.style.setProperty('--plot-left', pctX(plotLeft));
+  card.style.setProperty('--plot-width', pctX(plotWidth));
+  card.style.top = 'calc(' + plotTop / height * 100 + '% + ' + offset + 'px)';
+  card.style.maxHeight = 'calc(' + plotHeight / height * 100 + '% - ' + offset + 'px)';
+}
+
+function requestMeasurement() {
+  measurement.revision++;
+  measurement.result = null;
+  $('measureStatus').textContent = '';
+  renderMeasurement();
+  if (measurement.raf || (measurement.a === null && measurement.b === null)) return;
+  measurement.raf = requestAnimationFrame(() => {
+    measurement.raf = 0;
+    const { revision, a, b } = measurement;
+    if (a !== null || b !== null) worker.postMessage({ type: 'measure', id: revision, a, b });
+  });
+}
+
+function setMeasureCursors(a, b) {
+  if (measurement.a === a && measurement.b === b) return;
+  measurement.a = a;
+  measurement.b = b;
+  requestMeasurement();
+}
+
+function setMeasureMode(active) {
+  measurement.active = active;
+  renderMeasurement();
+}
+
+function resetMeasurement() {
+  measurement.active = false;
+  measurement.a = measurement.b = null;
+  requestMeasurement();
+}
+
+function placeMeasureCursor(point, key, offset = 0) {
+  const frame = state.lastFrame;
+  if (!measurement.active || $('butMeasure').disabled || !frame) return;
+  const lo = Math.max(frame.trigger ? frame.from : state.stats.absoluteStart, Math.ceil(frame.from));
+  const hi = Math.ceil(frame.to) - 1;
+  if (lo > hi) return;
+  const f = point.x / point.width + offset;
+  const abs = Math.max(lo, Math.min(hi, Math.round(frame.from + f * (frame.to - frame.from))));
+  if (key === 'a') setMeasureCursors(abs, measurement.b);
+  else if (key === 'b' || (measurement.a !== null && measurement.b === null && !isMeasureEvicted('a'))) {
+    setMeasureCursors(measurement.a, abs);
+  } else setMeasureCursors(abs, null);
+}
+
+function legacyCopy(text) {
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.readOnly = true;
+  area.style.cssText = 'position:fixed;inset:0 auto auto 0;opacity:0';
+  document.body.appendChild(area);
+  const focused = document.activeElement;
+  area.select();
+  try { return document.execCommand('copy'); }
+  finally { area.remove(); focused?.focus({ preventScroll: true }); }
+}
+
+async function copyMeasurement() {
+  const fields = [
+    ['A: t · I · U', 'abA'], ['B: t · I · U', 'abB'], ['Время', 'abTime'], ['Разности B − A', 'abDelta'],
+    ['I: min … max · среднее', 'abI'], ['U: min … max · среднее', 'abU'], ['Заряд', 'abCharge'],
+    ['Средняя мощность', 'abPower'], ['Пар', 'abPairs'], ['DIO: смены маски', 'abDio'],
+  ];
+  const text = 'PowerProfiler — измерение A/B\n' + fields.map(([label, id]) => label + ': ' + $(id).textContent).join('\n');
+  const revision = measurement.revision;
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    copied = true;
+  } catch (_) {
+    // Local file or browser policy may deny the asynchronous Clipboard API.
+    try { copied = legacyCopy(text); } catch (_) { /* reported below */ }
+  }
+  if (revision === measurement.revision) {
+    $('measureStatus').textContent = copied ? 'Скопировано' : 'Не удалось скопировать';
+  }
+}
+
+function initMeasurement() {
+  const toggle = $('butMeasure');
+  toggle.addEventListener('click', () => setMeasureMode(!measurement.active));
+  $('butMeasureClear').addEventListener('click', () => setMeasureCursors(null, null));
+  $('butMeasureCopy').addEventListener('click', copyMeasurement);
+  $('butMeasurePeaks').addEventListener('click', () => {
+    const { from, to } = state.lastFrame;
+    $('measureStatus').textContent = '';
+    measurement.peakRevision = measurement.revision;
+    worker.postMessage({ type: 'measure-peaks', id: ++measurement.peakId, from, to });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.code !== 'KeyM' || e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey
+      || toggle.disabled || document.querySelector('dialog[open], details[open]')
+      || e.target.closest?.('input, textarea, select, [contenteditable]')) return;
+    e.preventDefault();
+    setMeasureMode(!measurement.active);
+  });
+}
+
+// ---------------------------------------------------------------- trigger
+function visibleTriggerWindow(frame = state.lastFrame) {
+  if (!frame?.windowAvg || !(frame.pps > 0) || frame.to <= frame.from) return null;
+  const span = frame.to - frame.from;
+  return { windowMs: span * 1000 / frame.pps, pairs: Math.round(span), previewFrom: Math.round(frame.from) };
+}
+
+function updateTriggerControls() {
+  const enabled = !!triggerMode.settings;
+  const busy = state.starting || state.stopping || state.opening || state.demoRunning;
+  const window = visibleTriggerWindow();
+  const tooWide = window && window.pairs > C.MAX_TRIGGER_PAIRS;
+  const windowMs = window?.windowMs ?? triggerMode.settings?.windowMs;
+  const readout = windowMs ? measureValue(windowMs, 'мс') : 'По первому кадру';
+  if ($('triggerWindowReadout').textContent !== readout) $('triggerWindowReadout').textContent = readout;
+  $('triggerWindowHint').hidden = !tooWide;
+  $('triggerMenu').dataset.enabled = String(enabled);
+  $('butTriggerApply').disabled = busy || !!tooWide;
+  $('butTriggerApply').textContent = enabled ? 'Применить' : 'Включить';
+  $('butTriggerOff').disabled = busy || !enabled;
+  $('butTriggerPick').disabled = busy || !state.lastFrame?.levelAxes?.[$('triggerSource').value];
+  $('triggerGuideLabel').disabled = busy;
+}
+
+function sendTriggerSettings(settings, previewFrom) {
+  triggerMode.engaged = !!settings;
+  worker.postMessage({ type: 'trigger', id: ++triggerMode.id,
+    settings: settings && { ...settings, previewFrom } });
+}
+
+function armTriggerFromFirstFrame(frame) {
+  if (!state.recording || state.starting || state.stopping || frame.trigger
+    || !triggerMode.settings || triggerMode.engaged) return;
+  const range = visibleTriggerWindow(frame);
+  if (!range) return;
+  triggerMode.settings.windowMs = range.windowMs;
+  sendTriggerSettings(triggerMode.settings, range.previewFrom);
+}
+
+function setTriggerSettings(settings) {
+  setTriggerPick(null);
+  if (!settings && !triggerMode.settings && !triggerMode.engaged) return;
+  const range = visibleTriggerWindow();
+  if (settings) {
+    settings.windowMs = range?.windowMs ?? (triggerMode.engaged ? triggerMode.settings?.windowMs : null);
+    setFollow(false);
+  }
+  triggerMode.settings = settings;
+  if (settings?.windowMs && state.recording) sendTriggerSettings(settings, range?.previewFrom);
+  else if (triggerMode.engaged) sendTriggerSettings(null);
+  $('triggerInfo').textContent = !settings ? '' : !state.recording ? 'Триггер: при следующем старте'
+    : settings.windowMs ? 'Триггер: ожидание фронта' : 'Триггер: ждём первый кадр записи';
+  updateTriggerControls();
+  drawTriggerGuide();
+}
+
+function renderTriggerState(m) {
+  if (m.id !== triggerMode.id || m.phase === 'off') return;
+  if (m.phase === 'invalid') {
+    setTriggerSettings(null);
+    logErr(m.message || 'Неверные настройки триггера');
+    return;
+  }
+  const stopped = m.phase === 'stopped';
+  const message = (m.phase === 'captured' || stopped) && m.abs !== null
+    ? 'T ' + measureTimestamp(m.timeSeconds) + (stopped ? ' · стоп' : '')
+    : stopped ? 'нет срабатываний'
+    : m.phase === 'collecting' ? 'сбор окна' : 'ожидание фронта';
+  $('triggerInfo').textContent = 'Триггер: ' + message + ' · окно ' + measureValue(m.windowMs, 'мс');
+}
+
+function drawTriggerGuide() {
+  const frame = state.lastFrame;
+  const { pickSource, pickLevel, settings } = triggerMode;
+  const source = pickSource ?? settings?.source;
+  const level = pickSource ? pickLevel : settings?.level;
+  const axis = frame?.levelAxes?.[source];
+  const guide = $('triggerGuide');
+  guide.hidden = !axis || !Number.isFinite(level) || level < axis.min || level > axis.max || axis.max <= axis.min;
+  if (guide.hidden) return;
+  const { plotLeft, plotWidth, width, height } = frame.layout;
+  const y = axis.bottom - (level - axis.min) / (axis.max - axis.min) * (axis.bottom - axis.top);
+  guide.style.left = plotLeft / width * 100 + '%';
+  guide.style.width = plotWidth / width * 100 + '%';
+  guide.style.top = y / height * 100 + '%';
+  $('triggerGuideLabel').hidden = !!pickSource;
+  $('triggerGuidePreview').hidden = !pickSource;
+  const label = $(pickSource ? 'triggerGuidePreview' : 'triggerGuideLabel');
+  const text = 'T ' + source.toUpperCase() + ' ' + measureValue(level, source === 'i' ? 'мА' : 'мВ');
+  if (label.textContent !== text) label.textContent = text;
+}
+
+function setTriggerPick(source) {
+  if (source === triggerMode.pickSource) return;
+  triggerMode.pickSource = source;
+  triggerMode.pickLevel = null;
+  $('triggerPickHint').textContent = source ? 'Укажите высоту на дорожке ' + source.toUpperCase() + ' · Esc — отмена' : '';
+  if (source) {
+    canvas.style.cursor = '';
+    clearSample();
+  }
+  drawTriggerGuide();
+}
+
+function triggerLevelAt(point) {
+  const axis = state.lastFrame?.levelAxes?.[triggerMode.pickSource];
+  if (!point.signal || !axis || point.y < axis.top || point.y > axis.bottom || axis.bottom <= axis.top) return null;
+  const f = (axis.bottom - point.y) / (axis.bottom - axis.top);
+  const level = Number((axis.min + f * (axis.max - axis.min)).toPrecision(12));
+  return Math.max(axis.min, Math.min(axis.max, level));
+}
+
+function commitTriggerLevel(level) {
+  const source = triggerMode.pickSource;
+  setTriggerPick(null);
+  $('triggerLevel').value = String(level);
+  if (triggerMode.settings?.source === source) {
+    triggerMode.settings.level = level;
+    if (triggerMode.engaged) worker.postMessage({ type: 'trigger-level', id: ++triggerMode.id, level });
+    drawTriggerGuide();
+  } else {
+    // Reopen after the chart's pointerdown, which dismisses outside menus.
+    requestAnimationFrame(() => {
+      $('triggerMenu').open = true;
+      $('triggerLevel').focus({ preventScroll: true });
+    });
+  }
+}
+
+function initTrigger() {
+  const menu = $('triggerMenu');
+  const source = $('triggerSource');
+  const syncLevel = () => {
+    const digital = source.value[0] === 'd';
+    $('butTriggerPick').hidden = $('triggerLevel').disabled = $('triggerLevel').hidden = $('triggerLevelLabel').hidden = digital;
+    $('triggerLevelLabel').textContent = source.value === 'i' ? 'Порог, мА' : 'Порог, мВ';
+    updateTriggerControls();
+  };
+  source.addEventListener('change', syncLevel);
+  syncLevel();
+  $('triggerForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    if ($('butTriggerApply').disabled) return;
+    setTriggerSettings({
+      source: source.value,
+      edge: $('triggerEdge').value,
+      level: source.value[0] === 'd' ? null : $('triggerLevel').valueAsNumber,
+      prePercent: $('triggerPre').valueAsNumber,
+    });
+    closeMenu(menu);
+  });
+  $('butTriggerOff').addEventListener('click', () => {
+    setTriggerSettings(null);
+    closeMenu(menu);
+  });
+  $('butTriggerPick').addEventListener('click', () => {
+    closeMenu(menu);
+    setTriggerPick(source.value);
+  });
+  $('triggerGuideLabel').addEventListener('click', () => {
+    const active = triggerMode.settings?.source;
+    if (!active) return;
+    // The form may contain an unapplied draft for a different source.
+    source.value = active;
+    syncLevel();
+    setTriggerPick(active);
+  });
+}
+
 // ---------------------------------------------------------------- viewport
 let viewportOps = [];
 let viewportRaf = 0;
 function queueViewport(msg) {
   // Сохраняем порядок операций внутри одного animation frame: быстрые
   // wheel/pan не должны терять часть смещения или кратности zoom.
+  const navigate = msg.fit || msg.zoomAt || msg.panByPixels || msg.setRange;
+  if (msg.follow === true || (triggerMode.engaged && navigate)) setTriggerSettings(null);
+  else if (navigate) setTriggerPick(null);
   viewportOps.push(msg);
   if (viewportRaf) return;
   viewportRaf = requestAnimationFrame(() => {
@@ -875,14 +1317,14 @@ function rangeCenteredAt(abs) {
   if (!s?.pairs) return null;
   const { absoluteStart: start, absoluteEnd: end } = s;
   const f = state.lastFrame;
-  const oldSpan = f && !f.autoAll ? f.to - f.from : Math.round(pps() * 0.5);
+  const oldSpan = f && !f.autoAll && f.to > f.from ? f.to - f.from : Math.round(pps() * 0.5);
   const span = Math.min(end - start, Math.max(8, oldSpan));
   const from = Math.max(start, Math.min(abs - span / 2, end - span));
   return [from, from + span];
 }
 
 function requestMetrics() {
-  worker.postMessage({ type: 'metrics', withAvg: $('withAvg').checked });
+  worker.postMessage({ type: 'metrics' });
 }
 
 function initChart() {
@@ -915,7 +1357,25 @@ function initChart() {
       overview: inPlotX && y >= (layout?.overviewTop ?? Infinity) && y < (layout?.height ?? rect.height),
     };
   };
-  canvas.addEventListener('wheel', (e) => {
+  const chartWrap = $('chartWrap');
+  const chartTarget = (e) => e.target === canvas || e.target.classList.contains('measure-tag');
+  const cursorAt = (e, point) => {
+    if (!measurement.active || $('butMeasure').disabled) return null;
+    if (e.target.dataset.cursor) return e.target.dataset.cursor;
+    const f = state.lastFrame;
+    if (!point.signal || point.y < f.layout.plotTop) return null;
+    let best = 7; // CSS pixels, not device pixels
+    let hit = null;
+    for (const key of ['a', 'b']) {
+      const abs = measurement[key];
+      if (abs === null || isMeasureEvicted(key) || abs < f.from || abs >= f.to) continue;
+      const distance = Math.abs((abs - f.from) / (f.to - f.from) * point.width - point.x) / point.scaleX;
+      if (distance < best) { best = distance; hit = key; }
+    }
+    return hit;
+  };
+  chartWrap.addEventListener('wheel', (e) => {
+    if (!chartTarget(e)) return;
     e.preventDefault();
     const { x, width } = pointAt(e);
     const factor = e.deltaY < 0 ? 1.3 : 1 / 1.3;
@@ -925,23 +1385,44 @@ function initChart() {
 
   let drag = null;
   let lastSample = 0;
-  canvas.addEventListener('pointerdown', (e) => {
-    if (!e.isPrimary || e.button !== 0) return;
-    drag = { x: e.clientX, y: e.clientY, pan: pointAt(e).signal, moved: false };
+  chartWrap.addEventListener('pointerdown', (e) => {
+    if (!e.isPrimary || e.button !== 0 || !chartTarget(e)) return;
+    const point = pointAt(e);
+    if (triggerMode.pickSource) {
+      const level = triggerLevelAt(point);
+      if (level !== null) commitTriggerLevel(level);
+      e.preventDefault();
+      return;
+    }
+    const key = cursorAt(e, point);
+    const f = state.lastFrame;
+    const offset = key ? (measurement[key] - f.from) / (f.to - f.from) - point.x / point.width : 0;
+    drag = { id: e.pointerId, x: e.clientX, y: e.clientY, pan: point.signal, moved: false,
+      key, offset, onTag: e.target !== canvas };
     canvas.setPointerCapture(e.pointerId);
+    if (key) e.preventDefault();
   });
-  canvas.addEventListener('pointermove', (e) => {
+  chartWrap.addEventListener('pointermove', (e) => {
     if (!e.isPrimary) return;
-    const { x, width, scaleX, signal } = pointAt(e);
-    if (drag) {
+    if (triggerMode.pickSource) {
+      triggerMode.pickLevel = chartTarget(e) ? triggerLevelAt(pointAt(e)) : null;
+      drawTriggerGuide();
+      return;
+    }
+    if (!chartTarget(e) && !drag) { if (state.pointerOnPlot) clearSample(); return; }
+    const point = pointAt(e);
+    const { x, width, scaleX, signal } = point;
+    if (drag?.id === e.pointerId) {
       const dx = e.clientX - drag.x;
       drag.moved ||= Math.abs(dx) > 3 || Math.abs(e.clientY - drag.y) > 3;
-      if (drag.moved && drag.pan && dx && state.stats?.pairs) {
+      if (drag.moved && drag.key) placeMeasureCursor(point, drag.key, drag.offset);
+      else if (drag.moved && drag.pan && dx && state.stats?.pairs) {
         drag.x = e.clientX;
         setFollow(false);
         queueViewport({ panByPixels: { dx: dx * scaleX, width }, autoAll: false, follow: false });
       }
     }
+    canvas.style.cursor = drag?.key || cursorAt(e, point) ? 'ew-resize' : '';
     const now = performance.now();
     if (signal && state.stats?.pairs) {
       state.pointerOnPlot = true;
@@ -951,23 +1432,39 @@ function initChart() {
       }
     } else if (state.pointerOnPlot) clearSample();
   });
-  canvas.addEventListener('pointerup', (e) => {
-    if (!e.isPrimary || !drag) return;
-    const click = !drag.moved;
+  chartWrap.addEventListener('pointerup', (e) => {
+    if (drag?.id !== e.pointerId) return;
+    const { key, offset, onTag } = drag;
+    const moved = drag.moved || Math.abs(e.clientX - drag.x) > 3 || Math.abs(e.clientY - drag.y) > 3;
     drag = null;
-    if (!click) return;
-    const { x, width, overview, signal } = pointAt(e);
+    const point = pointAt(e);
+    if (key && moved) placeMeasureCursor(point, key, offset);
+    if (moved) return;
+    const { x, width, overview, signal } = point;
     if (overview && state.stats?.pairs) {
-      const { absoluteStart, absoluteEnd } = state.stats;
-      const setRange = rangeCenteredAt(absoluteStart + (x / width) * (absoluteEnd - absoluteStart));
+      const f = state.lastFrame;
+      const visibleSnapshot = f?.trigger && f.windowAvg;
+      const start = visibleSnapshot ? f.from : state.stats.absoluteStart;
+      const end = visibleSnapshot ? f.to : state.stats.absoluteEnd;
+      const setRange = rangeCenteredAt(start + (x / width) * (end - start));
       setFollow(false);
       queueViewport({ follow: false, setRange });
-    } else if (signal) requestMetrics();
+    } else if (signal && !onTag) {
+      // A click can place B even inside A's drag hit zone.
+      if (measurement.active && (!key || measurement.b === null)) placeMeasureCursor(point);
+      else if (!measurement.active) requestMetrics();
+    }
   });
-  canvas.addEventListener('lostpointercapture', () => { drag = null; });
+  canvas.addEventListener('lostpointercapture', (e) => { if (drag?.id === e.pointerId) drag = null; });
   canvas.addEventListener('pointercancel', clearSample);
-  canvas.addEventListener('dblclick', fitView);
-  canvas.addEventListener('pointerleave', clearSample);
+  canvas.addEventListener('dblclick', () => { if (!measurement.active && !triggerMode.pickSource) fitView(); });
+  chartWrap.addEventListener('pointerleave', () => {
+    clearSample();
+    if (triggerMode.pickSource) {
+      triggerMode.pickLevel = null;
+      drawTriggerGuide();
+    }
+  });
 }
 
 // ---------------------------------------------------------------- files
@@ -990,6 +1487,8 @@ async function openFile(file) {
   if (state.opening || state.demoRunning || state.recording || state.starting || state.stopping) return;
   state.opening = true;
   state.lastError = '';
+  setTriggerSettings(null);
+  resetMeasurement();
   updateCaptureControls();
   try {
     $('progress').textContent = 'чтение ' + file.name + '…';
@@ -1009,11 +1508,13 @@ async function openFile(file) {
 function startDemo(seconds) {
   if (state.recording || state.starting || state.stopping || state.demoRunning || state.opening) return;
   state.demoRunning = true;
+  setTriggerSettings(null);
   state.source = 'demo';
   state.stats = null;
   state.lastError = '';
   resetUartView();
   clearSample();
+  resetMeasurement();
   setFollow(false);
   $('progress').textContent = 'Демо…';
   updateCaptureControls();
@@ -1028,7 +1529,6 @@ worker.onmessage = (ev) => {
     case 'boot':
       break;
     case 'ready': {
-      state.calib = C.defaultCalibration(state.cfg.shuntOhm, state.cfg.shuntRangeMv);
       $('storageInfo').textContent = 'буфер ' + int(m.capacity) + ' пар · ' + mib(m.storage.totalBytes)
         + ' (raw ' + mib(m.storage.rawBytes) + ' + summaries ' + (m.storage.summaryBytes / 1024).toFixed(0) + ' КиБ)';
       requestMetrics();
@@ -1045,8 +1545,23 @@ worker.onmessage = (ev) => {
     case 'frame':
       drawFrame(m);
       break;
+    case 'trigger-state':
+      renderTriggerState(m);
+      break;
     case 'metrics':
       renderMetrics(m);
+      break;
+    case 'measurement':
+      if (m.id === measurement.revision) {
+        measurement.result = m;
+        renderMeasurement();
+      }
+      break;
+    case 'measurement-peaks':
+      if (m.id === measurement.peakId && measurement.peakRevision === measurement.revision) {
+        if (m.a !== null && m.b !== null) setMeasureCursors(m.a, m.b);
+        else $('measureStatus').textContent = 'Нет отсчётов в этом окне';
+      }
       break;
     case 'sample':
       if (state.pointerOnPlot) displaySample(m.sample);
@@ -1077,7 +1592,6 @@ worker.onmessage = (ev) => {
       resetUartView();
       clearSample();
       setFollow(false);
-      state.calib = m.header.calib || state.calib;
       if (m.header.cfg && m.header.cfg.time_us) {
         state.cfg.timeUs = m.header.cfg.time_us;
         state.cfg.clkKhz = m.header.cfg.clk_khz || state.cfg.clkKhz;
@@ -1121,11 +1635,13 @@ worker.onmessage = (ev) => {
       break;
     case 'finished':
       state.recording = false;
+      if (triggerMode.settings && !triggerMode.engaged) $('triggerInfo').textContent = 'Триггер: при следующем старте';
       updateCaptureControls();
       log('запись зафиксирована: ' + int(m.stats.pairs) + ' пар');
       break;
     case 'reset-ok':
       state.stats = null;
+      resetMeasurement();
       resetUartView();
       clearSample();
       setFollow(false);
@@ -1171,17 +1687,21 @@ function updateStorageEstimate() {
 }
 
 function initPanels() {
-  const menus = [$('fileMenu'), $('viewMenu')];
+  const menus = [$('fileMenu'), $('viewMenu'), $('triggerMenu')];
   document.addEventListener('pointerdown', (e) => {
     for (const menu of menus) if (menu.open && !menu.contains(e.target)) menu.open = false;
   });
   for (const menu of menus) menu.addEventListener('toggle', () => {
-    if (menu.open) for (const other of menus) if (other !== menu) other.open = false;
+    if (!menu.open) return;
+    setTriggerPick(null);
+    for (const other of menus) if (other !== menu) other.open = false;
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || document.querySelector('dialog[open]')) return;
     const menu = menus.find((item) => item.open);
     if (menu) closeMenu(menu);
+    else if (triggerMode.pickSource) setTriggerPick(null);
+    else if (measurement.active) setMeasureMode(false);
   });
 
   const settings = $('settingsDialog');
@@ -1223,7 +1743,6 @@ function init() {
   $('shunt').value = '0.33';
   $('adcRange').value = '163.84';
   $('uartBaud').value = '115200';
-  state.calib = C.defaultCalibration();
 
   $('butConnect').addEventListener('click', () => (state.port ? disconnect() : connect()));
   $('butStart').addEventListener('click', startRecording);
@@ -1243,11 +1762,13 @@ function init() {
     if (state.recording || state.starting || state.stopping || state.opening || state.demoRunning) return;
     if ((state.stats?.pairs || state.stats?.uartPackets) && !confirm('Очистить буфер?')) return;
     readConfig();
-    state.calib = C.defaultCalibration(state.cfg.shuntOhm, state.cfg.shuntRangeMv);
+    const calib = C.defaultCalibration(state.cfg.shuntOhm, state.cfg.shuntRangeMv);
     state.source = 'live';
     state.lastError = '';
     $('stSource').textContent = 'живая запись';
-    worker.postMessage({ type: 'reset', capacity: capacityForConfig(), cfg: state.cfg, calib: state.calib });
+    setTriggerSettings(null);
+    resetMeasurement();
+    worker.postMessage({ type: 'reset', capacity: capacityForConfig(), cfg: state.cfg, calib });
   });
   for (const [id, message] of Object.entries({
     butSave: { type: 'save-combined' },
@@ -1280,17 +1801,15 @@ function init() {
   $('follow').addEventListener('change', () => {
     state.follow = $('follow').checked;
     if (state.follow && state.lastFrame) {
-      queueViewport({
-        follow: true,
-        autoAll: false,
-        setRange: [state.lastFrame.from, state.lastFrame.to],
-      });
-    } else queueViewport({ follow: false });
+      const { from, to } = state.lastFrame;
+      queueViewport({ follow: true, autoAll: false, setRange: to > from ? [from, to] : [0, pps() * 0.1] });
+    } else queueViewport({ follow: state.follow });
   });
   for (const id of ['showDio', 'showPoints', 'showRange', 'showGrid', 'showUartLabels', 'overlay']) {
     $(id).addEventListener('change', () => pushView());
   }
-  $('withAvg').addEventListener('change', requestMetrics);
+  initMeasurement();
+  initTrigger();
   for (const id of ['speed', 'retention', 'clk', 'pktcnt', 'shunt', 'adcRange']) {
     $(id).addEventListener('change', updateStorageEstimate);
   }

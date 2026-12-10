@@ -29,6 +29,7 @@ const PPCore = (() => {
   const GROUP_BYTES = 7;
   const BASE = 64;                 // must stay a power of two
   const RAW_BYTES_PER_PAIR = 7;    // U24 LE, signed I24 LE, DIO8
+  const MAX_TRIGGER_PAIRS = 250000;
   const U32_EMPTY = 0xFFFFFFFF;
 
   const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
@@ -226,6 +227,7 @@ const PPCore = (() => {
     a.maxI = -0x80000000;
     a.sumU = 0;
     a.sumI = 0;
+    a.sumUI = 0;
     a.dioOr = 0;
     a.dioAnd = 255;
     a.dioFirst = 0;
@@ -264,6 +266,7 @@ const PPCore = (() => {
     }
     a.sumU += u;
     a.sumI += i;
+    a.sumUI += u * i;
     a.pairs++;
     a.dioLast = d;
   }
@@ -280,6 +283,7 @@ const PPCore = (() => {
       a.maxI = b.maxI;
       a.sumU = b.sumU;
       a.sumI = b.sumI;
+      a.sumUI = b.sumUI;
       a.dioOr = b.dioOr;
       a.dioAnd = b.dioAnd;
       a.dioFirst = b.dioFirst;
@@ -292,6 +296,7 @@ const PPCore = (() => {
       if (b.maxI > a.maxI) a.maxI = b.maxI;
       a.sumU += b.sumU;
       a.sumI += b.sumI;
+      a.sumUI += b.sumUI;
       a.dioOr |= b.dioOr;
       a.dioAnd &= b.dioAnd;
       if (a.dioLast !== b.dioFirst) {
@@ -334,6 +339,7 @@ const PPCore = (() => {
       maxI: new Int32Array(slots),
       sumU: new Float64Array(slots),
       sumI: new Float64Array(slots),
+      sumUI: new Float64Array(slots),
       dioOr: new Uint8Array(slots),
       dioAnd: new Uint8Array(slots),
       dioFirst: new Uint8Array(slots),
@@ -344,8 +350,8 @@ const PPCore = (() => {
   }
 
   function levelBytes(l) {
-    // tag + 4 numeric extrema/sums + five byte-wide DIO fields + changes
-    return l.slots * (4 + 4 * 4 + 8 * 2 + 1 * 5 + 4);
+    // tag + 4 extrema + 3 Float64 sums + five byte-wide DIO fields + changes
+    return l.slots * (4 + 4 * 4 + 8 * 3 + 1 * 5 + 4);
   }
 
   /**
@@ -472,6 +478,7 @@ const PPCore = (() => {
       l.maxI[slot] = a.maxI;
       l.sumU[slot] = a.sumU;
       l.sumI[slot] = a.sumI;
+      l.sumUI[slot] = a.sumUI;
       l.dioOr[slot] = a.dioOr;
       l.dioAnd[slot] = a.dioAnd;
       l.dioFirst[slot] = a.dioFirst;
@@ -492,6 +499,7 @@ const PPCore = (() => {
       out.maxI = l.maxI[slot];
       out.sumU = l.sumU[slot];
       out.sumI = l.sumI[slot];
+      out.sumUI = l.sumUI[slot];
       out.dioOr = l.dioOr[slot];
       out.dioAnd = l.dioAnd[slot];
       out.dioFirst = l.dioFirst[slot];
@@ -602,6 +610,32 @@ const PPCore = (() => {
 
     metrics(from, to) {
       return accResult(this.summarizeExact(from, to, this._queryB));
+    }
+
+    /** Return the first absolute pair containing each exact current extreme. */
+    currentExtremaIndices(from, to) {
+      from = Math.max(this.startAbs, Math.ceil(from));
+      to = Math.min(this.endAbs, Math.ceil(to));
+      if (to <= from) return { minIndex: null, maxIndex: null };
+      const whole = this.summarizeExact(from, to, this._queryB);
+      const minI = whole.minI;
+      const maxI = whole.maxI;
+      const firstWith = (target, isMax) => {
+        let lo = from;
+        let hi = to - 1;
+        while (lo < hi) {
+          const mid = Math.floor((lo + hi) / 2);
+          const prefix = this.summarizeExact(from, mid + 1, this._queryB);
+          const hasTarget = isMax ? prefix.maxI === target : prefix.minI === target;
+          if (hasTarget) hi = mid;
+          else lo = mid + 1;
+        }
+        return lo;
+      };
+      return {
+        minIndex: firstWith(minI, false),
+        maxIndex: firstWith(maxI, true),
+      };
     }
 
     /**
@@ -907,7 +941,7 @@ const PPCore = (() => {
       slots += Math.ceil(cap / bw) + 2;
       if (bw >= cap) break;
     }
-    const summary = slots * 45;
+    const summary = slots * 53;
     return {
       capacity: cap,
       rawBytes: cap * RAW_BYTES_PER_PAIR,
@@ -928,6 +962,7 @@ const PPCore = (() => {
     GROUP_BYTES,
     BASE,
     RAW_BYTES_PER_PAIR,
+    MAX_TRIGGER_PAIRS,
     signed24,
     decodeStatus,
     hasUartCapability,

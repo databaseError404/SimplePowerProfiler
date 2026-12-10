@@ -24,6 +24,7 @@ let acceptPairs = false;
 let uartArmed = false;
 let startedAt = 0;
 let stoppedAt = 0;
+let recordingStartAbs = 0;
 let lastDio = null;
 let latestAbs = -1;
 let seqLast = null;
@@ -45,7 +46,10 @@ let lastStatsAt = 0;
 let lastUartFlushAt = 0;
 let pendingUart = [];
 let frameSeq = 0;
-let avgRequested = false;
+let trigger = null;
+let seqGapPending = false;
+let contiguousStartAbs = 0;
+const emptyTriggerStore = new C.RingStore(64);
 
 function post(msg, transfer) {
   self.postMessage(msg, transfer || []);
@@ -65,6 +69,27 @@ function currentRange() {
   let to = Math.min(Math.max(start + 1, end), vp.to);
   if (to <= from) { from = start; to = Math.max(start + 1, end); }
   return { from, to };
+}
+
+// A time window [from,to) contains pair indices ceil(from)..ceil(to)-1.
+function sampleBounds(from, to, source = store) {
+  if (!source) return { from: 0, to: 0 };
+  const a = Math.max(source.startAbs, Math.min(source.endAbs, Math.ceil(from)));
+  const b = Math.max(a, Math.min(source.endAbs, Math.ceil(to)));
+  return { from: a, to: b };
+}
+
+function windowMetrics(from, to, source = store) {
+  const bounds = sampleBounds(from, to, source);
+  return source.metrics(bounds.from, bounds.to);
+}
+
+function displayStore() {
+  return trigger ? trigger.snapshot || trigger.preview || emptyTriggerStore : store;
+}
+
+function displayRange(source = displayStore()) {
+  return trigger ? { from: source.startAbs, to: source.endAbs } : currentRange();
 }
 
 function clampViewport() {
@@ -90,12 +115,239 @@ function clampViewport() {
   vp.to = from + span;
 }
 
+function postTriggerState(phase, id, tr = trigger, message = undefined) {
+  const abs = tr?.abs ?? null;
+  const out = {
+    type: 'trigger-state',
+    id,
+    phase,
+    count: tr?.snapshot?.length ?? 0,
+    abs,
+    timeSeconds: abs === null ? null : abs / pps(),
+    windowMs: tr?.windowMs ?? null,
+  };
+  if (message) out.message = message;
+  post(out);
+}
+
+function restoreAfterTrigger(tr) {
+  if (!tr) return;
+  const reference = tr.snapshot || tr.preview;
+  if (reference) {
+    vp.autoAll = false;
+    vp.from = reference.startAbs >= store.startAbs
+      ? reference.startAbs : store.endAbs - reference.length;
+    vp.to = vp.from + reference.length;
+  } else if (tr.savedViewport) {
+    vp = { ...vp, ...tr.savedViewport };
+  }
+  vp.follow = false;
+  clampViewport();
+}
+
+function copyWindow(source, from, count) {
+  from = Math.ceil(from);
+  if (!Number.isInteger(from) || !Number.isInteger(count) || count < 1
+      || from < source.startAbs || from + count > source.endAbs) return null;
+  const copy = new C.RingStore(count);
+  copy.resetAbsolute(from);
+  for (let abs = from; abs < from + count; abs++) {
+    copy.append(source.u(abs), source.i(abs), source.dio(abs));
+  }
+  return copy;
+}
+
+function copyPreview(tr) {
+  if (!Number.isFinite(tr.previewFrom) || store.length < tr.windowCount) return null;
+  // Between drawing and arming, the left edge of the live ring may have advanced.
+  const from = Math.max(store.startAbs, Math.min(tr.previewFrom, store.endAbs - tr.windowCount));
+  return copyWindow(store, from, tr.windowCount);
+}
+
+function previewFirstCompleteWindow() {
+  if (trigger.preview || trigger.snapshot || trigger.pending || !trigger.runActive) return;
+  const from = store.endAbs - trigger.windowCount;
+  if (from < Math.max(store.startAbs, trigger.runStartAbs)) return;
+  // Arming before recording has no reference trace. Keep the first full window
+  // as a reference to set the threshold, without marking it as a trigger hit.
+  trigger.preview = copyWindow(store, from, trigger.windowCount);
+  scheduleRender(false);
+  visibleMetrics();
+}
+
+function makeTrigger(settings, id) {
+  const { source, edge, level, windowMs, prePercent, previewFrom } = settings;
+  const digital = /^d[0-7]$/.test(source);
+  if (source !== 'i' && source !== 'u' && !digital) return { error: 'Неверный источник триггера' };
+  if (edge !== 'rising' && edge !== 'falling') return { error: 'Неверный фронт триггера' };
+  if (!digital && !Number.isFinite(level)) return { error: 'Уровень триггера должен быть числом' };
+  if (!Number.isFinite(windowMs) || windowMs <= 0) {
+    return { error: 'Длительность окна должна быть положительным числом' };
+  }
+  if (!Number.isFinite(prePercent) || prePercent < 0 || prePercent > 90) {
+    return { error: 'Предыстория должна быть от 0 до 90 %' };
+  }
+  const rate = pps();
+  const roundedCount = Math.round(windowMs * rate / 1000);
+  const windowCount = Math.max(1, roundedCount);
+  if (!Number.isSafeInteger(windowCount) || windowCount > C.MAX_TRIGGER_PAIRS || windowCount > store.capacity) {
+    return { error: 'Приблизьте график: окно триггера слишком длинное для буфера' };
+  }
+  return {
+    value: {
+      id, source,
+      mask: digital ? 1 << Number(source[1]) : 0,
+      level: digital ? 0.5 : level,
+      factor: source === 'i' ? calib.k_shunt_ma_per_code : calib.k_bus_mv_per_code,
+      rising: edge === 'rising',
+      phase: 'waiting',
+      windowCount,
+      preCount: Math.floor(windowCount * prePercent / 100),
+      windowMs: windowCount * 1000 / rate,
+      previewFrom,
+      snapshot: null,
+      preview: null,
+      pending: null,
+      abs: null,
+      prev: null,
+      lastCaptureAt: -Infinity,
+      runActive: acceptPairs,
+      runStartAbs: recordingStartAbs,
+    },
+  };
+}
+
+function applyTriggerMessage(m) {
+  if (m.settings == null) {
+    const previous = trigger;
+    restoreAfterTrigger(previous);
+    trigger = null;
+    postTriggerState('off', m.id, null);
+  } else {
+    const previous = trigger;
+    const savedViewport = previous?.savedViewport || {
+      from: vp.from, to: vp.to, autoAll: vp.autoAll, follow: vp.follow,
+    };
+    const made = makeTrigger(m.settings, m.id);
+    if (made.error) {
+      restoreAfterTrigger(previous);
+      trigger = null;
+      postTriggerState('invalid', m.id, null, made.error);
+    } else {
+      const next = made.value;
+      next.savedViewport = savedViewport;
+      const sameWindow = previous && previous.windowCount === next.windowCount;
+      if (sameWindow) {
+        next.snapshot = previous.snapshot;
+        next.preview = previous.preview;
+        next.abs = previous.snapshot ? previous.abs : null;
+        next.lastCaptureAt = previous.lastCaptureAt;
+        next.runActive = previous.runActive;
+        next.runStartAbs = previous.runStartAbs;
+      }
+      next.pending = null;
+      next.prev = null;
+      next.phase = previous?.phase === 'stopped' && !next.runActive ? 'stopped' : 'waiting';
+      if (!sameWindow && next.runActive) next.preview = copyPreview(next);
+      else if (sameWindow && !next.snapshot && !next.preview && next.runActive) next.preview = copyPreview(next);
+      trigger = next;
+      vp.follow = false;
+      postTriggerState(next.phase, m.id, next);
+    }
+  }
+  scheduleRender(true);
+  visibleMetrics();
+}
+
+function beginTriggerRun() {
+  recordingStartAbs = store.endAbs;
+  if (!trigger) return;
+  trigger.phase = 'waiting';
+  trigger.snapshot = null;
+  trigger.pending = null;
+  trigger.abs = null;
+  trigger.prev = null;
+  trigger.lastCaptureAt = -Infinity;
+  trigger.runActive = true;
+  trigger.runStartAbs = recordingStartAbs;
+  trigger.preview = copyPreview(trigger);
+  postTriggerState('waiting', trigger.id);
+  scheduleRender(true);
+  visibleMetrics();
+}
+
+function finishTriggerSnapshot(tr) {
+  const { abs, first } = tr.pending;
+  const snapshot = copyWindow(store, first, tr.windowCount);
+  if (!snapshot) {
+    tr.pending = null;
+    if (!tr.snapshot) tr.phase = 'waiting';
+    return;
+  }
+  tr.snapshot = snapshot;
+  tr.preview = null;
+  tr.pending = null;
+  tr.abs = abs;
+  tr.phase = 'captured';
+  tr.lastCaptureAt = C.now();
+  postTriggerState('captured', tr.id);
+  scheduleRender(false);
+  visibleMetrics();
+}
+
+function applyTriggerLevelMessage(m) {
+  if (!trigger || (trigger.source !== 'i' && trigger.source !== 'u') || !Number.isFinite(m.level)) {
+    postTriggerState('invalid', m.id, null, 'Уровень можно менять только для аналогового триггера');
+    return;
+  }
+  trigger.id = m.id;
+  trigger.level = m.level;
+  trigger.prev = null;
+  trigger.pending = null;
+  if (trigger.phase !== 'stopped') trigger.phase = 'waiting';
+  postTriggerState(trigger.phase, m.id, trigger);
+}
+
+function processTriggerSample(abs, u, i, dio, skipEdge) {
+  const tr = trigger;
+  if (!tr?.runActive) return;
+  const value = tr.mask ? Number(!!(dio & tr.mask)) : (tr.source === 'i' ? i : u) * tr.factor;
+  const prev = tr.prev;
+  tr.prev = value;
+  if (skipEdge) {
+    // Do not infer a crossing or complete a pending window across a known gap.
+    if (tr.pending) {
+      tr.pending = null;
+      if (!tr.snapshot) {
+        tr.phase = 'waiting';
+        postTriggerState('waiting', tr.id);
+      }
+    }
+    return;
+  }
+  if (!tr.pending && prev !== null) {
+    const crossed = tr.rising ? prev < tr.level && value >= tr.level : prev > tr.level && value <= tr.level;
+    const first = abs - tr.preCount;
+    // Ignore edges during post-trigger acquisition or during the frame holdoff.
+    if (crossed && first >= Math.max(store.startAbs, tr.runStartAbs, contiguousStartAbs)
+        && C.now() - tr.lastCaptureAt >= 33) {
+      tr.pending = { abs, first, end: first + tr.windowCount };
+      if (!tr.snapshot) {
+        tr.phase = 'collecting';
+        postTriggerState('collecting', tr.id);
+      }
+    }
+  }
+  if (tr.pending && store.endAbs >= tr.pending.end) finishTriggerSnapshot(tr);
+}
+
 function noteSeq(seq) {
   if (seqLast !== null) {
     const gap = (seq - seqLast) & 0xFFFF;
     if (gap > 1) {
       seqGaps++;
       seqLost += gap - 1;
+      seqGapPending = true;
     }
   }
   seqLast = seq;
@@ -106,10 +358,14 @@ function configureParser() {
     uartCommands: [CMD.UART],
     onPair(u, i, dio) {
       if (!acceptPairs) return;
+      const skipEdge = seqGapPending;
+      seqGapPending = false;
       const abs = store.totalReceived;
+      if (skipEdge) contiguousStartAbs = abs;
       store.append(u, i, dio);
       latestAbs = abs;
       lastDio = dio;
+      processTriggerSample(abs, u, i, dio, skipEdge);
     },
     onUart(payload) {
       if (acceptPairs && uartArmed && C.validUartBaud(cfg.uartBaud)) receiveUart(payload);
@@ -145,6 +401,11 @@ function configureParser() {
 function resetStore(capacity) {
   const safe = Math.max(64, Math.floor(capacity || 1));
   store = new C.RingStore(safe);
+  trigger = null;
+  seqGapPending = false;
+  contiguousStartAbs = 0;
+  recordingStartAbs = 0;
+  emptyTriggerStore.clear();
   acceptPairs = false;
   uartArmed = false;
   recording = false;
@@ -158,7 +419,6 @@ function resetStore(capacity) {
   seqGaps = 0;
   seqLost = 0;
   statusSnapshots = [];
-  avgRequested = false;
   device = {};
   view.selectedUartAbs = null;
   vp = { from: 0, to: Math.max(1, store.endAbs), autoAll: true, follow: false };
@@ -529,7 +789,7 @@ function drawTimeAxis(range, layout) {
   ctx.textAlign = 'left';
 }
 
-function drawOverview(range, layout) {
+function drawOverview(range, layout, source = store) {
   const area = layout.overviewArea;
   ctx.fillStyle = '#101923';
   ctx.fillRect(0, area.top, layout.width, area.bottom - area.top);
@@ -538,8 +798,8 @@ function drawOverview(range, layout) {
   ctx.moveTo(0, area.top + 0.5);
   ctx.lineTo(layout.width, area.top + 0.5);
   ctx.stroke();
-  if (store && store.length) {
-    const cols = store.buildColumns(store.startAbs, store.endAbs, Math.max(2, Math.floor(layout.plotWidth / 2)));
+  if (source?.length) {
+    const cols = source.buildColumns(source.startAbs, source.endAbs, Math.max(2, Math.floor(layout.plotWidth / 2)));
     let lo = Infinity, hi = -Infinity;
     const k = calib.k_shunt_ma_per_code;
     for (let c = 0; c < cols.columns; c++) {
@@ -566,8 +826,8 @@ function drawOverview(range, layout) {
       ctx.stroke();
     }
   }
-  const total = Math.max(1, store ? store.endAbs - store.startAbs : 1);
-  const start = store ? store.startAbs : 0;
+  const total = Math.max(1, source?.length ?? 0);
+  const start = source?.startAbs ?? 0;
   const x0 = layout.plotLeft + (range.from - start) / total * layout.plotWidth;
   const x1 = layout.plotLeft + (range.to - start) / total * layout.plotWidth;
   const left = Math.max(layout.plotLeft, Math.min(layout.plotRight, x0));
@@ -588,8 +848,9 @@ function uartMarkerX(abs, range, layout) {
 
 function selectedUartInRange(range) {
   const abs = view.selectedUartAbs;
+  const source = displayStore();
   return Number.isFinite(abs) && abs >= range.from && abs < range.to
-    && abs >= store.startAbs && abs < store.endAbs ? abs : null;
+    && abs >= source.startAbs && abs < source.endAbs ? abs : null;
 }
 
 function uartCompactText(text) {
@@ -692,6 +953,22 @@ function drawUartMarkers(range, layout) {
   ctx.stroke();
 }
 
+function drawTriggerMarker(abs, range, layout) {
+  if (!Number.isFinite(abs) || abs < range.from || abs >= range.to) return;
+  const x = layout.plotLeft + (abs - range.from) / Math.max(1, range.to - range.from) * layout.plotWidth;
+  ctx.strokeStyle = '#ff4f78';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([5, 3]);
+  ctx.beginPath();
+  ctx.moveTo(Math.round(x) + 0.5, layout.plotTop);
+  ctx.lineTo(Math.round(x) + 0.5, layout.axisTop);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = '#ff4f78';
+  ctx.font = 'bold 12px Consolas, monospace';
+  ctx.fillText('T', Math.min(layout.plotRight - 10, x + 3), layout.plotTop + 12);
+}
+
 function drawSelectedUart(range, layout) {
   const abs = selectedUartInRange(range);
   if (abs === null) return;
@@ -740,18 +1017,24 @@ function ensureCanvas() {
   return true;
 }
 
-function renderFrame(extra = {}) {
+function renderFrame() {
   if (!store) return;
   if (!ensureCanvas()) {
     post({ type: 'fatal', message: 'OffscreenCanvas недоступен. Нужен актуальный Chrome/Edge.' });
     return;
   }
-  clampViewport();
-  const range = currentRange();
+  if (!trigger) clampViewport();
+  const source = displayStore();
+  const range = displayRange(source);
   const layout = chartLayout(range);
   const t0 = C.now();
+  const frameMetrics = windowMetrics(range.from, range.to, source);
+  const windowAvg = frameMetrics.pairs ? {
+    u_mV: frameMetrics.avgU * calib.k_bus_mv_per_code,
+    i_mA: frameMetrics.avgI * calib.k_shunt_ma_per_code,
+  } : null;
   const cols = range.to > range.from
-    ? store.buildColumns(range.from, range.to, Math.max(2, Math.floor(layout.plotWidth)))
+    ? source.buildColumns(range.from, range.to, Math.max(2, Math.floor(layout.plotWidth)))
     : null;
   const t1 = C.now();
 
@@ -760,8 +1043,15 @@ function renderFrame(extra = {}) {
   ctx.fillStyle = '#0e1620';
   ctx.fillRect(layout.plotLeft, layout.plotTop, layout.plotWidth, Math.max(0, layout.axisTop - layout.plotTop));
   const hasData = !!cols && cols.count.some((v) => v > 0);
+  let levelAxes = null;
   if (hasData) {
     const scales = computeScales(cols);
+    const iArea = view.overlay ? layout.overlayArea : layout.iArea;
+    const uArea = view.overlay ? layout.overlayArea : layout.uArea;
+    levelAxes = {
+      i: { min: scales.i.a, max: scales.i.b, top: iArea.top, bottom: iArea.bottom },
+      u: { min: scales.u.a, max: scales.u.b, top: uArea.top, bottom: uArea.bottom },
+    };
     drawTimeGrid(range, layout);
     if (view.overlay) {
       const area = layout.overlayArea;
@@ -787,18 +1077,26 @@ function renderFrame(extra = {}) {
       ctx.fillStyle = '#f6d365';
       ctx.fillText('U · мВ', 4, layout.uArea.top + 12, Math.max(1, layout.plotLeft - 7));
     }
-  } else if (store.length) {
+  } else if (trigger && !trigger.snapshot) {
+    ctx.fillStyle = '#aab8c5';
+    ctx.font = '13px "Segoe UI", sans-serif';
+    const text = trigger.phase === 'stopped' ? 'Нет срабатываний' : 'Ожидание триггера…';
+    ctx.fillText(text, layout.plotLeft + 8, layout.plotTop + 20);
+  } else if (source.length) {
     ctx.fillStyle = '#aab8c5';
     ctx.font = '13px "Segoe UI", sans-serif';
     ctx.fillText('В окне нет данных', layout.plotLeft + 8, layout.plotTop + 20);
   }
 
   if (layout.dioArea && cols) drawDio(cols, layout.dioArea, layout);
-  drawUartLabels(range, layout);
-  drawSelectedUart(range, layout);
+  if (range.from < range.to) {
+    drawUartLabels(range, layout);
+    drawSelectedUart(range, layout);
+  }
+  if (trigger?.snapshot) drawTriggerMarker(trigger.abs, range, layout);
   drawTimeAxis(range, layout);
-  drawUartMarkers(range, layout);
-  drawOverview(range, layout);
+  if (range.from < range.to) drawUartMarkers(range, layout);
+  drawOverview(range, layout, source);
 
   const t2 = C.now();
   const bitmap = canvas.transferToImageBitmap();
@@ -817,7 +1115,11 @@ function renderFrame(extra = {}) {
       raw: cols ? cols.raw : false,
       from: range.from,
       to: range.to,
-      autoAll: vp.autoAll,
+      pps: pps(),
+      windowAvg,
+      levelAxes,
+      trigger: trigger ? { abs: trigger.snapshot ? trigger.abs : null, count: trigger.snapshot ? source.length : 0 } : null,
+      autoAll: !trigger && vp.autoAll,
       follow: vp.follow,
       exact: !!cols && cols.step <= 1,
       dots: !!cols && view.showPoints && cols.step <= 0.5,
@@ -849,40 +1151,83 @@ function scheduleRender(force = false) {
   }, delay);
 }
 
-function visibleMetrics(withAvg) {
-  if (withAvg !== undefined) avgRequested = !!withAvg;
+function visibleMetrics() {
   if (!store) return;
-  clampViewport();
-  const range = currentRange();
-  const win = store.metrics(range.from, range.to);
-  // The summary stores exact sums, so averages are O(number of touched buckets)
-  // rather than a raw O(N) pass.
-  if (!avgRequested) { win.avgU = null; win.avgI = null; }
+  if (!trigger) clampViewport();
+  const source = displayStore();
+  const range = displayRange(source);
+  const win = windowMetrics(range.from, range.to, source);
   const all = store.metrics(store.startAbs, store.endAbs);
-  post({ type: 'metrics', win, all, from: range.from, to: range.to, pps: pps() });
+  post({ type: 'metrics', win, all, from: range.from, to: range.to, pps: pps(), calib });
+}
+
+function sampleObject(abs, source = store) {
+  const u = source.u(abs);
+  const i = source.i(abs);
+  return {
+    pair: abs,
+    timeSeconds: abs / pps(),
+    u,
+    i,
+    dio: source.dio(abs),
+    u_mV: u * calib.k_bus_mv_per_code,
+    i_mA: i * calib.k_shunt_ma_per_code,
+  };
 }
 
 function sampleAt(x, width) {
-  if (!store || !store.length) return;
-  const range = currentRange();
+  const source = displayStore();
+  if (!source || !source.length) return;
+  const range = displayRange(source);
   const f = Math.max(0, Math.min(1, x / Math.max(1, width)));
-  const abs = Math.max(store.startAbs,
-    Math.min(store.endAbs - 1, Math.floor(range.from + f * (range.to - range.from))));
-  const u = store.u(abs);
-  const i = store.i(abs);
-  const dio = store.dio(abs);
-  post({
-    type: 'sample',
-    sample: {
-      pair: abs,
-      timeSeconds: abs / pps(),
-      u,
-      i,
-      dio,
-      u_mV: u * calib.k_bus_mv_per_code,
-      i_mA: i * calib.k_shunt_ma_per_code,
-    },
-  });
+  const abs = Math.max(source.startAbs,
+    Math.min(source.endAbs - 1, Math.floor(range.from + f * (range.to - range.from))));
+  post({ type: 'sample', sample: sampleObject(abs, source) });
+}
+
+function measure(m) {
+  const source = displayStore();
+  if (!source) return;
+  const sample = (abs) => Number.isInteger(abs) && abs >= source.startAbs && abs < source.endAbs
+    ? sampleObject(abs, source) : null;
+  const a = sample(m.a);
+  const b = sample(m.b);
+  let range = null;
+  if (a && b) {
+    const first = Math.min(a.pair, b.pair);
+    const last = Math.max(a.pair, b.pair);
+    const acc = source.summarizeExact(first, last + 1);
+    const n = acc.pairs;
+    const kU = calib.k_bus_mv_per_code;
+    const kI = calib.k_shunt_ma_per_code;
+    const endpointI = a.i + b.i;
+    const rate = pps();
+    range = {
+      dtSeconds: (last - first) / rate,
+      deltaU_mV: (b.u - a.u) * kU,
+      deltaI_mA: (b.i - a.i) * kI,
+      pairs: n,
+      minU_mV: acc.minU * kU,
+      maxU_mV: acc.maxU * kU,
+      avgU_mV: (acc.sumU / n) * kU,
+      minI_mA: acc.minI * kI,
+      maxI_mA: acc.maxI * kI,
+      avgI_mA: (acc.sumI / n) * kI,
+      // Integrate over the time between the endpoint samples, not N full periods.
+      charge_mAh: (acc.sumI - endpointI * 0.5) * kI / (rate * 3600),
+      avgPower_mW: (acc.sumUI / n) * kU * kI / 1000,
+      dioChanges: acc.dioChanges,
+    };
+  }
+  post({ type: 'measurement', id: m.id, a, b, range });
+}
+
+function measurePeaks(m) {
+  const source = displayStore();
+  if (!source) return;
+  const bounds = sampleBounds(m.from, m.to, source);
+  const peaks = source.currentExtremaIndices(bounds.from, bounds.to);
+  post({ type: 'measurement-peaks', id: m.id, a: peaks.minIndex, b: peaks.maxIndex });
 }
 
 function uartQuery(m) {
@@ -1283,6 +1628,7 @@ async function runDemo(seconds, rate) {
 
 function applyViewportMessage(m) {
   if (m.view) view = { ...view, ...m.view };
+  if (trigger) return;
   if (m.autoAll !== undefined) vp.autoAll = !!m.autoAll;
   if (m.follow !== undefined) vp.follow = !!m.follow;
   if (m.fit) {
@@ -1334,6 +1680,8 @@ self.onmessage = (ev) => {
         break;
       }
       case 'start': {
+        if (trigger && !trigger.runActive) beginTriggerRun();
+        else if (!trigger) recordingStartAbs = store.endAbs;
         acceptPairs = true;
         recording = true;
         startedAt = C.now();
@@ -1344,6 +1692,7 @@ self.onmessage = (ev) => {
         break;
       }
       case 'arm': {
+        beginTriggerRun();
         acceptPairs = true;
         startedAt = C.now();
         stoppedAt = 0;
@@ -1359,9 +1708,13 @@ self.onmessage = (ev) => {
         const bytes = new Uint8Array(m.buffer);
         parser.push(bytes);
         if (recording) {
-          if (vp.autoAll) { vp.from = store.startAbs; vp.to = store.endAbs; }
-          clampViewport();
-          scheduleRender(false);
+          if (!trigger) {
+            if (vp.autoAll) { vp.from = store.startAbs; vp.to = store.endAbs; }
+            clampViewport();
+            scheduleRender(false);
+          } else {
+            previewFirstCompleteWindow();
+          }
           sendStats(false);
         }
         flushUart(false);
@@ -1373,7 +1726,14 @@ self.onmessage = (ev) => {
         uartArmed = false;
         stoppedAt = C.now();
         flushUart(true);
-        clampViewport();
+        if (trigger) {
+          trigger.runActive = false;
+          trigger.pending = null;
+          trigger.phase = 'stopped';
+          postTriggerState('stopped', trigger.id, trigger);
+        } else {
+          clampViewport();
+        }
         scheduleRender(true);
         sendStats(true);
         post({ type: 'finished', stats: stats() });
@@ -1404,20 +1764,32 @@ self.onmessage = (ev) => {
       }
       case 'viewport': {
         applyViewportMessage(m);
-        clampViewport();
+        if (!trigger) clampViewport();
         scheduleRender(false);
         visibleMetrics();
         break;
       }
       case 'viewport-batch': {
         for (const op of m.ops || []) applyViewportMessage(op);
-        clampViewport();
+        if (!trigger) clampViewport();
         scheduleRender(false);
         visibleMetrics();
         break;
       }
       case 'metrics':
-        visibleMetrics(!!m.withAvg);
+        visibleMetrics();
+        break;
+      case 'trigger':
+        applyTriggerMessage(m);
+        break;
+      case 'trigger-level':
+        applyTriggerLevelMessage(m);
+        break;
+      case 'measure':
+        measure(m);
+        break;
+      case 'measure-peaks':
+        measurePeaks(m);
         break;
       case 'sample':
         sampleAt(m.x, m.width);
