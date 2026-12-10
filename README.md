@@ -16,6 +16,8 @@ Simple PowerProfiler on INA219, INA226, INA228, INA229, INA231, INA3221
 Этапы 1–4 выполнены почти полностью: baseline прошит, частоты пар измерены, DIO проверены стендом бегущего бита. UART RX реализован для PB4 и новой прошивки; по умолчанию 115200, 8N1. Проверки новой версии на приборе ещё не выполнены.
 Следующие доработки выполняются по одному этапу плана; Python viewer сохранён только как историческая наработка.
 
+![Распиновка CH582F: восемь входов DIO, UART RX и подключение датчика INA](docs/CH582F-pinout.png)
+
 ## For INA226, INA231, INA3221
 
 ![SCH](https://raw.githubusercontent.com/pvvx/SimplePowerProfiler/main/docs/SPP-INA3221.png)
